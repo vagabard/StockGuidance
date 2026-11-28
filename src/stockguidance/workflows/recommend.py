@@ -1,4 +1,6 @@
 from dataclasses import replace
+import sys
+import traceback
 from typing import Any
 
 from stockguidance.artifacts.ensembles import LoadedEnsemble
@@ -145,7 +147,16 @@ def _recommend(job: RecommendationJob, boundary: HistoryBoundary, calendar: Sess
 		except InsufficientTrainingData as error:
 			raise _failure(WorkflowStage.TRAINING, FailureCode.TRAINING_FAILED, str(error)) from None
 		except Exception:
-			raise _failure(WorkflowStage.TRAINING, FailureCode.TRAINING_FAILED, "Required mature-outcome training or artifact export failed") from None
+			details = traceback.format_exc()
+			error_log = job.retraining.artifact_path.with_suffix(".training-error.log")
+			try:
+				atomic_write(error_log, details.encode("utf-8"))
+			except Exception:
+				print("[training] could not save failure diagnostics; traceback follows",file=sys.stderr,flush=True)
+				print(details,file=sys.stderr,flush=True)
+			else:
+				print(f"[training] failure details saved to {error_log}",file=sys.stderr,flush=True)
+			raise _failure(WorkflowStage.TRAINING, FailureCode.TRAINING_FAILED, "Required mature-outcome training or artifact export failed; see [training] diagnostics on stderr") from None
 		try:
 			artifact = load_recommendation_artifact(training.artifact, ArtifactKind.MODEL)
 			require_compatible_artifact(artifact, job, request.timing, calendar)

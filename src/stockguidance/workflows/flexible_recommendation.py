@@ -6,7 +6,6 @@ from decimal import Decimal
 import json
 from pathlib import Path
 import sys
-from zoneinfo import ZoneInfo
 from typing import Any
 
 from stockguidance.artifacts.decoding import decode_features, decode_target
@@ -39,7 +38,7 @@ from stockguidance.portfolio.policy import AllocationPolicy
 from stockguidance.recommendations.configuration import RefreshMode
 from stockguidance.recommendations.eligibility import EligibilityPolicy
 from stockguidance.recommendations.jobs import RecommendationConfiguration, RetrainingConfiguration
-from stockguidance.recommendations.resolution import resolve_start, resolve_period
+from stockguidance.recommendations.resolution import resolve_requested_dates, resolve_period
 from stockguidance.universe.endpoints import EndpointSelection
 from stockguidance.targets.specification import TargetSpec
 
@@ -112,6 +111,8 @@ def resolve_setup(setup: RecommendationSetup, options: RecommendationOptions, *,
 	connect = connect or MySQLConnectionFactory()
 	clock = clock or SystemClock()
 	base = setup.template or {}
+	now = clock.now()
+	requested_start, requested_end = resolve_requested_dates(setup.start, setup.end, now)
 	source,names = source_from_database(setup.dbinfo,setup.data_root,connect)
 	if base.get("source") is not None and decode_source(base["source"]) != source.identity:
 		raise ValueError("Configured source differs from the database-owned source")
@@ -129,9 +130,6 @@ def resolve_setup(setup: RecommendationSetup, options: RecommendationOptions, *,
 	lookback = custom_features.get("lookback_sessions",20)
 	if type(lookback) is not int or lookback<1:
 		raise ValueError("Feature lookback must be a positive integer")
-	now = clock.now()
-	requested_end = date.fromisoformat(setup.end) if setup.end else now.astimezone(ZoneInfo("America/New_York")).date()
-	requested_start = resolve_start(setup.start,requested_end)
 	calendar = ExchangeCalendar(source.calendar_id,requested_start-timedelta(days=max(200,(lookback+2)*3)),max(requested_end,now.date())+timedelta(days=30))
 	period = resolve_period(setup.start,setup.end,calendar,now,publication_delay=delay,decision_lead=lead)
 	context = calendar.sessions(calendar.shift(period.sessions[0],-lookback).session_date,period.sessions[-1].session_date)

@@ -12,6 +12,7 @@ from stockguidance.training.batches import make_loader
 from stockguidance.training.checkpoints import checkpoint_identity, resume_checkpoint, save_checkpoint
 from stockguidance.training.configuration import Precision, TrainingConfig
 from stockguidance.training.data import dataset_revision, validate_chronology
+from stockguidance.training.diagnostics import training_phase
 from stockguidance.training.engine import evaluate_metrics, fit_epoch_metrics
 from stockguidance.training.resources import create_optimizer, resolve_resources
 from stockguidance.training.result import EpochMetrics, EvaluationKind, ExcludedSample, TrainingResult
@@ -86,25 +87,32 @@ def train_model(dataset: TrainingDataset | ArrayTrainingDataset, config: Trainin
 		if epoch == start_epoch + 1 or epoch % 10 == 0 or epoch == config.epochs:
 			print(f"Training epoch {epoch}/{config.epochs}: MAE={epoch_result.mae:.8g}", file=sys.stderr, flush=True)
 	evaluation_generator = torch.Generator().manual_seed(config.seed)
-	training_metrics = evaluate_metrics(model, make_loader(dataset, config, evaluation_generator, shuffle=False), resources, config.loss, output_transform)
-	evaluation_dataset = None if evaluation is None else evaluation if dataset.preprocessing is None else evaluation.with_preprocessing(dataset.preprocessing)
-	evaluation_metrics = None if evaluation_dataset is None else evaluate_metrics(model, make_loader(evaluation_dataset, config, evaluation_generator, shuffle=False), resources, config.loss, output_transform)
+	with training_phase("final training evaluation"):
+		training_metrics = evaluate_metrics(model, make_loader(dataset, config, evaluation_generator, shuffle=False), resources, config.loss, output_transform)
+	evaluation_metrics = None
+	if evaluation is not None:
+		with training_phase("held-out evaluation"):
+			evaluation_dataset = evaluation if dataset.preprocessing is None else evaluation.with_preprocessing(dataset.preprocessing)
+			evaluation_metrics = evaluate_metrics(model, make_loader(evaluation_dataset, config, evaluation_generator, shuffle=False), resources, config.loss, output_transform)
 	training_mae = training_metrics.mae
 	evaluation_mae = None if evaluation_metrics is None else evaluation_metrics.mae
-	provenance = TrainingProvenance(dataset.training_cutoff, dataset.training_cutoff, dataset.eligible[0].timing.entry_session.session_date, dataset.eligible[-1].timing.entry_session.session_date, dataset.eligible[-1].timing.exit_session.session_date, dataset.eligible[-1].timing.exit_session.closes_at, revision, tuple(sample.cache_key for sample in dataset.eligible), tuple(sample.cache_key for sample in dataset.excluded), config.seed, config.epochs, dataset.data_snapshot)
-	metadata = ArtifactMetadata(
-		semantics, config.model, provenance, str(torch.__version__),
-		preprocessing=dataset.preprocessing if versioned else None,
-		loss=config.loss if versioned else None,
-		universe=universe if versioned else None,
-	)
+	with training_phase("artifact metadata"):
+		provenance = TrainingProvenance(dataset.training_cutoff, dataset.training_cutoff, dataset.eligible[0].timing.entry_session.session_date, dataset.eligible[-1].timing.entry_session.session_date, dataset.eligible[-1].timing.exit_session.session_date, dataset.eligible[-1].timing.exit_session.closes_at, revision, tuple(sample.cache_key for sample in dataset.eligible), tuple(sample.cache_key for sample in dataset.excluded), config.seed, config.epochs, dataset.data_snapshot)
+		metadata = ArtifactMetadata(
+			semantics, config.model, provenance, str(torch.__version__),
+			preprocessing=dataset.preprocessing if versioned else None,
+			loss=config.loss if versioned else None,
+			universe=universe if versioned else None,
+		)
 	if checkpoint_path is not None:
-		if checkpoint_schema == "stockguidance-checkpoint-1":
-			save_checkpoint(checkpoint_path, identity, config.epochs, model, optimizer, scheduler, scaler, generator)
-		else:
-			save_checkpoint(checkpoint_path, identity, config.epochs, model, optimizer, scheduler, scaler, generator, schema=checkpoint_schema)
-	model.float()
-	artifact = export_artifact(artifact_path, model, metadata)
+		with training_phase("checkpoint save"):
+			if checkpoint_schema == "stockguidance-checkpoint-1":
+				save_checkpoint(checkpoint_path, identity, config.epochs, model, optimizer, scheduler, scaler, generator)
+			else:
+				save_checkpoint(checkpoint_path, identity, config.epochs, model, optimizer, scheduler, scaler, generator, schema=checkpoint_schema)
+	with training_phase("artifact export"):
+		model.float()
+		artifact = export_artifact(artifact_path, model, metadata)
 	target_kind = getattr(dataset.eligible[0].target_specification, "kind", None)
 	raw_return_metrics_available = getattr(target_kind, "value", target_kind) == "raw_return"
 	return TrainingResult(

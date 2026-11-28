@@ -2,22 +2,27 @@
 
 ## Date flags and automatic ticker selection
 
-The normal command refreshes required data, selects tickers, trains a matching
+The normal command reads prepared data, selects tickers, trains a matching
 model, and ranks recommendations. Run from the project directory:
 
 ```powershell
 & .\.venv\Scripts\python.exe -m stockguidance.cli.recommend --start-date=-1y --format text
 & .\.venv\Scripts\python.exe -m stockguidance.cli.recommend --start-date -1y --trim-dollar-volume-percent 5 --format text
 & .\.venv\Scripts\python.exe -m stockguidance.cli.recommend --start-date=-1y --trim-dollar-volume-percent 5 --volume-sample-sessions 40
+& .\.venv\Scripts\python.exe -m stockguidance.cli.recommend --start-date=-2y --end-date=-1y --trim-dollar-volume-percent 5 --format text
 & .\.venv\Scripts\python.exe -m stockguidance.cli.recommend --start-date 2026-09-01 --tickers AAPL MSFT
 ```
 
-`--start-date` accepts an ISO date, `-Ny` calendar years, or `-Nd` calendar days.
-The offset is relative to `--end-date`, which defaults to today in New York.
+Both date flags accept an ISO date, `-Ny` calendar years, or `-Nd` calendar days.
+An end offset is relative to today in New York. A start offset is relative to
+the resolved end date, which defaults to today in New York. Thus
+`--start-date=-2y --end-date=-1y` selects three years ago through one year ago.
 Leap-day year offsets clamp to February 28. Both separated and equals forms
 of negative offsets work. Start dates advance to the first exchange session;
 end dates use the latest completed, published session in the requested range.
 Warm-up history is additional and does not change the membership endpoints.
+The updater must prepare the required sessions and channels before this command
+runs; recommendations do not fetch or repair database history.
 
 Before today's close the entry is normally today. After close, on weekends,
 and on holidays, the entry is the next exchange session. Publication delays

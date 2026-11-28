@@ -17,6 +17,7 @@ from stockguidance.portfolio.precision import ExecutionPolicy
 from stockguidance.portfolio.serialization import decimal_text
 from stockguidance.recommendations.configuration import ArtifactKind, RefreshMode
 from stockguidance.recommendations.options import RecommendationOptions
+from stockguidance.recommendations.resolution import RecommendationDateError
 from stockguidance.reporting.recommendations import recommendation_payload, render_recommendations
 from stockguidance.workflows.failures import StageExecutionError
 
@@ -25,7 +26,7 @@ def build_parser() -> argparse.ArgumentParser:
 	parser = argparse.ArgumentParser(description="Refresh and validate explicit previous_close or entry_open signals, then rank close-to-next-session-close suggestions.")
 	parser.add_argument("--config", type=Path, help="Optional recommendation/model settings JSON")
 	parser.add_argument("--start-date", help="ISO date or offset from end, e.g. -1y or -30d")
-	parser.add_argument("--end-date", help="ISO data endpoint; defaults to today")
+	parser.add_argument("--end-date", help="ISO data endpoint or offset from today, e.g. -1y or -30d; defaults to today in New York")
 	parser.add_argument("--tickers", nargs="+", help="Ordered symbols, separated by spaces or commas")
 	parser.add_argument("--trim-dollar-volume-percent", type=str, help="Remove the bottom percentage by average shares times close; default 0")
 	parser.add_argument("--volume-sample-sessions", type=int, help="Explicit evenly spaced sample size, at least 2; default all sessions")
@@ -52,8 +53,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 	values = list(sys.argv[1:] if argv is None else argv)
 	# argparse otherwise interprets -1y as an option rather than a date value.
 	for index in range(len(values)-2,-1,-1):
-		if values[index]=="--start-date" and re.fullmatch(r"-\d+[yd]",values[index+1]):
-			values[index:index+2] = [f"--start-date={values[index+1]}"]
+		if values[index] in ("--start-date", "--end-date") and re.fullmatch(r"-\d+[yd]",values[index+1]):
+			values[index:index+2] = [f"{values[index]}={values[index+1]}"]
 	arguments = parser.parse_args(values)
 	if arguments.config is None and arguments.start_date is None:
 		parser.error("Provide --start-date or --config")
@@ -107,6 +108,9 @@ def main(argv: list[str] | None = None) -> int:
 		output = json.dumps(recommendation_payload(result), sort_keys=True, allow_nan=False) if arguments.format == "json" else render_recommendations(result)
 		print(output)
 		return 0
+	except RecommendationDateError as error:
+		print(json.dumps({"successful": False, "stage": "request", "failure": "invalid_request", "message": str(error)}))
+		return 2
 	except PreparationRequired as error:
 		print(json.dumps({"successful":False,"stage":"data","failure":"database_preparation_required","message":str(error)}))
 		return 1

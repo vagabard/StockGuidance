@@ -17,6 +17,7 @@ from stockguidance.targets.specification import TargetSpec, TargetSpecification
 from stockguidance.training.configuration import TrainingConfig
 from stockguidance.training.result import TrainingResult
 from stockguidance.training.service import train_model
+from stockguidance.training.diagnostics import training_phase
 from stockguidance.preprocessing import PreprocessingSpec, fit_training_preprocessing
 from stockguidance.artifacts.contracts import ArtifactUniverse
 
@@ -89,7 +90,8 @@ def train_from_history(request: HistoryTrainingRequest, boundary: HistoryBoundar
 		universe = request.universe or ArtifactUniverse(repository.features.ticker_ids, tuple(repository.selection["ticker_labels"]), repository.selection["selection_mode"], getattr(repository,"revision"))
 		training = train_model(array_dataset, request.configuration, request.artifact_path, evaluation=array_evaluation, checkpoint_path=request.checkpoint_path, resume_from=request.resume_from, universe=universe)
 		timings = {**repository.timings, "case_phases":timer.values["phases"]}
-		atomic_write(request.artifact_path.with_suffix(".data.json"), encode_json({"schema":"prepared-data-report-1", "selection":repository.selection,"timings":timings}))
+		with training_phase("data preparation report"):
+			atomic_write(request.artifact_path.with_suffix(".data.json"), encode_json({"schema":"prepared-data-report-1", "selection":repository.selection,"timings":timings}))
 		return replace(training, data_preparation=timings)
 	dataset = build_training_dataset(request.decisions, request.training_cutoff, request.features, request.target, boundary, calendar, publication, repository, request.availability_policy, request.data_snapshot, request.channel_repository)
 	if not dataset.eligible:

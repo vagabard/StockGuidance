@@ -5,7 +5,7 @@ import pytest
 
 from stockguidance.calendar.exchange import ExchangeCalendar
 from stockguidance.cli.recommend import parse_args
-from stockguidance.recommendations.resolution import resolve_start,resolve_period
+from stockguidance.recommendations.resolution import resolve_start,resolve_period,resolve_requested_dates
 from stockguidance.universe.endpoints import EndpointSelection,evenly_spaced,trim_candidates
 from stockguidance.workflows.flexible_recommendation import load_setup
 
@@ -19,6 +19,26 @@ def test_relative_start_is_anchored_to_end_and_leap_day_clamps():
 	assert resolve_start("-1y",date(2024,2,29))==date(2023,2,28)
 	assert resolve_start("-30d",date(2026,11,25))==date(2026,10,26)
 	assert resolve_start("2025-10-01",date(2026,11,25))==date(2025,10,1)
+
+
+@pytest.mark.parametrize("start,end,now,expected_start,expected_end", [
+	("-2y", "-1y", datetime(2026,11,28,1,tzinfo=timezone.utc), date(2023,11,27), date(2025,11,27)),
+	("-30d", "-7d", datetime(2026,11,28,1,tzinfo=timezone.utc), date(2026,10,21), date(2026,11,20)),
+	("-1y", "-1y", datetime(2024,2,29,15,tzinfo=timezone.utc), date(2022,2,28), date(2023,2,28)),
+])
+def test_relative_end_uses_new_york_today_and_start_uses_resolved_end(start,end,now,expected_start,expected_end):
+	assert resolve_requested_dates(start,end,now) == (expected_start,expected_end)
+
+
+def test_relative_end_resolves_holiday_and_retains_expressions(exchange):
+	result = resolve_period("-2y", "-1y", exchange, datetime(2026,11,28,1,tzinfo=timezone.utc))
+	assert result.requested_start == date(2023,11,27)
+	assert result.requested_end == date(2025,11,27)
+	assert result.sessions[-1].session_date == date(2025,11,26)
+	assert result.entry.session_date == date(2025,11,28)
+	assert result.replay
+	assert result.to_mapping()["start_expression"] == "-2y"
+	assert result.to_mapping()["end_expression"] == "-1y"
 
 
 def test_default_today_and_after_close_holiday_resolution(exchange):
@@ -53,6 +73,37 @@ def test_invalid_and_future_ranges_fail(exchange):
 def test_cli_accepts_negative_year_as_separate_or_equals_value(args):
 	parsed = parse_args(args)
 	assert parsed.start_date=="-1y" and parsed.policy=="retrain" and parsed.artifact is None
+
+
+@pytest.mark.parametrize("args", [
+	["--start-date", "-2y", "--end-date", "-1y"],
+	["--start-date=-2y", "--end-date=-1y"],
+	["--end-date", "-1y", "--start-date", "-2y"],
+])
+def test_cli_accepts_both_relative_date_flags(args):
+	parsed = parse_args(args)
+	assert parsed.start_date == "-2y" and parsed.end_date == "-1y"
+
+
+@pytest.mark.parametrize("start,end,message", [
+	("-2y", "bad", "Invalid recommendation end date"),
+	("-2y", "2025-02-30", "Invalid recommendation end date"),
+	("-2y", "-999999999999999999999999999y", "Invalid recommendation end date"),
+	("bad", "-1y", "Invalid recommendation start date"),
+	("2026-01-01", "2025-01-01", "Recommendation start follows its end"),
+	("-1y", "9999-01-01", "Recommendation data end cannot be in the future"),
+])
+def test_cli_reports_date_errors_before_reading_database(start,end,message,monkeypatch,capsys):
+	import json
+	from stockguidance.cli import recommend as cli
+	from stockguidance.workflows import flexible_recommendation as workflow
+	def unexpected_database_access(*args):
+		pytest.fail("Invalid dates must fail before database access")
+	monkeypatch.setattr(workflow,"source_from_database",unexpected_database_access)
+	assert cli.main([f"--start-date={start}",f"--end-date={end}"]) == 2
+	payload = json.loads(capsys.readouterr().out)
+	assert payload["stage"] == "request" and payload["failure"] == "invalid_request"
+	assert message in payload["message"]
 
 
 def test_percentile_uses_floor_stable_ties_and_does_not_invent_missing_measurements():
@@ -110,7 +161,11 @@ def test_current_mode_reports_universe_mismatch_instead_of_reshaping_model(recom
 		_artifact_owned_specification(configuration,artifact,current=True)
 
 
-def test_flexible_resolution_preserves_requested_zscore_input_and_target(tmp_path, monkeypatch):
+@pytest.mark.parametrize("start,end,expected_start,expected_end", [
+	("-1y", None, "2025-11-25", "2026-11-25"),
+	("-2y", "-1y", "2023-11-25", "2025-11-25"),
+])
+def test_flexible_resolution_preserves_requested_zscore_input_and_target(tmp_path, monkeypatch,start,end,expected_start,expected_end):
 	from stockguidance.config.source import SourceConfig, SourceIdentity, PriceAdjustment
 	from stockguidance.database.table_names import load_table_names
 	from stockguidance.models.policy import ModelRefreshPolicy
@@ -128,10 +183,12 @@ def test_flexible_resolution_preserves_requested_zscore_input_and_target(tmp_pat
 		return SimpleNamespace(features=replace(features,ticker_ids=(1,2)),selection=selection)
 	monkeypatch.setattr(module, "load_prepared_history", prepared)
 	target = TargetSpecV2(kind=TargetKind.RETURN_ZSCORE_PER_TICKER, rolling_window_sessions=20)
-	setup = load_setup(None, start="-1y", template={"features": {"channels": ["price_delta_zscore_20"]}, "target": target.to_mapping()})
+	setup = load_setup(None, start=start, end=end, template={"features": {"channels": ["price_delta_zscore_20"]}, "target": target.to_mapping()})
 	clock = type("Clock", (), {"now": lambda self: datetime(2026, 11, 25, 15, tzinfo=timezone.utc)})()
 	configuration, _ = module.resolve_setup(setup, RecommendationOptions(ModelRefreshPolicy.RETRAIN, tmp_path / "model.sgmodel"), connect=object(), clock=clock)
 	assert configuration.target == target
 	assert isinstance(configuration.features, FeatureSpecV2)
 	assert configuration.features.channel_keys == ("price_delta_zscore_20",)
 	assert configuration.target.raw_formula == "close(T+1) / close(T) - 1"
+	assert configuration.resolution_metadata["requested_start"] == expected_start
+	assert configuration.resolution_metadata["requested_end"] == expected_end

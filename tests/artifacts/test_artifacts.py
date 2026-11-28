@@ -127,6 +127,33 @@ def test_atomic_export_failure_preserves_previous_artifact(artifact, tmp_path, m
 	assert [item.name for item in tmp_path.iterdir()] == [artifact.path.name]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(),reason="CUDA is required for the export backend regression")
+def test_wide_cuda_model_exports_and_loads_on_cpu(artifact,tmp_path):
+	loaded = load_artifact(artifact)
+	features = replace(loaded.metadata.semantics.features,ticker_ids=tuple(range(1,8242)),lookback_sessions=20)
+	metadata = replace(loaded.metadata,semantics=replace(loaded.metadata.semantics,features=features),model=ModelSpec())
+	torch.manual_seed(0)
+	model = build_model(metadata.model,features).to("cuda")
+	model.train()
+	reference = export_artifact(tmp_path/"wide.sgmodel",model,metadata)
+	assert model.training and next(model.parameters()).device.type == "cuda"
+	reloaded = load_artifact(reference)
+	assert next(reloaded.model.parameters()).device.type == "cpu"
+	assert all(torch.equal(value.cpu(),reloaded.model.state_dict()[name]) for name,value in model.state_dict().items())
+	with torch.inference_mode():
+		probe = torch.linspace(-0.1,0.1,features.input_size).reshape(1,-1)
+		assert torch.isfinite(reloaded.model(probe)).all()
+
+
+def test_export_still_rejects_predictions_changed_by_serialization(artifact,tmp_path):
+	loaded = load_artifact(artifact)
+	forward = loaded.model.forward
+	loaded.model.forward = lambda inputs:forward(inputs)+1
+	with pytest.raises(ValueError,match="did not preserve valid predictions"):
+		export_artifact(tmp_path/"invalid.sgmodel",loaded.model,loaded.metadata)
+	assert not (tmp_path/"invalid.sgmodel").exists()
+
+
 @pytest.mark.parametrize("layer", list(LayerType))
 def test_actual_mlp_layer_implementations_round_trip(training, samples, tmp_path, layer):
 	dataset, evaluation, config = training

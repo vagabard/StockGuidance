@@ -174,3 +174,26 @@ def test_explicit_allocator_policy_is_not_overridden(training, monkeypatch):
 	import os
 	assert os.environ["PYTORCH_ALLOC_CONF"] == "expandable_segments:False"
 	assert resources.device.type == "cpu"
+
+
+@pytest.mark.parametrize("phase,function",[
+	("final training evaluation","evaluate_metrics"),
+	("artifact metadata","TrainingProvenance"),
+	("checkpoint save","save_checkpoint"),
+	("artifact export","export_artifact"),
+])
+def test_post_training_failure_reports_phase_and_original_exception(training,tmp_path,monkeypatch,capsys,phase,function):
+	dataset,_,config = training
+	def fail(*args,**kwargs):
+		raise RuntimeError("fixture post-training failure")
+	monkeypatch.setattr(service,function,fail)
+	checkpoint = tmp_path/"training.pt" if function == "save_checkpoint" else None
+	with pytest.raises(RuntimeError,match="fixture post-training failure"):
+		train_model(dataset,replace(config,epochs=1),tmp_path/"model.sgmodel",checkpoint_path=checkpoint)
+	output = capsys.readouterr()
+	assert output.out == ""
+	assert "Training epoch 1/1:" in output.err
+	assert f"[training] {phase}: failed after" in output.err
+	assert "Traceback (most recent call last):" in output.err
+	assert "RuntimeError: fixture post-training failure" in output.err
+	assert not (tmp_path/"model.sgmodel").exists()

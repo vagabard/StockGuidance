@@ -18,6 +18,19 @@ from stockguidance.workflows.failures import FailureCode, StageExecutionError, S
 from stockguidance.workflows.train_model import train_from_history
 
 
+def test_training_failure_preserves_traceback_beside_artifact(recommender,capsys):
+	job = retraining_job(recommender)
+	def fail(*args):
+		raise OSError("fixture export failed after fitting")
+	with pytest.raises(StageExecutionError) as error:
+		recommender.run(job,trainer=fail)
+	assert error.value.failure.stage is WorkflowStage.TRAINING
+	assert "fixture export failed" not in str(error.value)
+	log = job.retraining.artifact_path.with_suffix(".training-error.log")
+	assert "OSError: fixture export failed after fitting" in log.read_text(encoding="utf-8")
+	assert f"failure details saved to {log}" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("policy", list(ModelRefreshPolicy))
 def test_both_complete_paths_share_specs_and_use_only_the_explicit_artifact(recommender, policy):
 	job = recommender.job if policy is ModelRefreshPolicy.CURRENT else retraining_job(recommender)

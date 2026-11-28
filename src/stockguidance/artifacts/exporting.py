@@ -31,9 +31,13 @@ def export_artifact(path: Path, model: nn.Module, metadata: ArtifactMetadata) ->
 	was_training = model.training
 	try:
 		model.eval()
+		# Validate serialization on the same inference backend. CPU/CUDA
+		# reduction order can differ for wide inputs despite identical weights.
+		loaded.model.to(device=parameter.device, dtype=parameter.dtype)
+		device_probe = probe.to(device=parameter.device, dtype=parameter.dtype)
 		with torch.inference_mode():
-			before = model(probe.to(device=parameter.device, dtype=parameter.dtype)).float().cpu()
-			after = loaded.model(probe)
+			before = model(device_probe).float().cpu()
+			after = loaded.model(device_probe).float().cpu()
 		if not isinstance(before, torch.Tensor) or not isinstance(after, torch.Tensor) or before.shape != (1, len(metadata.semantics.features.ticker_ids)) or not torch.isfinite(before).all() or not torch.allclose(before, after, rtol=1e-4, atol=1e-6):
 			raise ValueError("Inference export did not preserve valid predictions")
 	finally:

@@ -150,7 +150,23 @@ def load_prepared_history(
 				days = tuple(s.session_date for s in sessions)
 				session_rows = list(rows(f"SELECT id,transaction_date,raw_complete,raw_revision FROM {date_table} WHERE transaction_date IN ({marks(days)}) ORDER BY transaction_date", days, "session coverage"))
 				if len(session_rows) != len(days) or any(not r[2] or not r[3] for r in session_rows):
-					raise PreparationRequired("Raw sessions are incomplete; run update_market_data for the requested dates and warmup")
+					by_day = {str(r[1]): r for r in session_rows}
+					problems = []
+					for reason, affected in (
+						("missing session rows", tuple(str(day) for day in days if str(day) not in by_day)),
+						("raw_complete=0", tuple(str(r[1]) for r in session_rows if not r[2])),
+						("missing raw_revision", tuple(str(r[1]) for r in session_rows if not r[3])),
+					):
+						if affected:
+							preview = ", ".join(affected[:10])
+							if len(affected) > 10:
+								preview += f", ... ({len(affected)-10} more)"
+							problems.append(f"{reason}: {len(affected)} sessions [{preview}]")
+					raise PreparationRequired(
+						f"Raw sessions are incomplete for required range {days[0]} through {days[-1]} (including warmup); "
+						+ "; ".join(problems)
+						+ ". Run update_market_data for the requested dates and warmup"
+					)
 				date_ids = {str(r[1]): int(r[0]) for r in session_rows}
 				ids = tuple(date_ids[str(s.session_date)] for s in sessions)
 				if not DatabaseReadinessGuard(names).check(ReadScope(date_ids=ids), transaction).ready:
@@ -192,7 +208,16 @@ def load_prepared_history(
 						definition = ZScoreSeriesDefinition(source_key(source.identity),calendar.calendar_id,ZScoreFamily(family),stored_channel.window,VOLUME_CALCULATION_VERSION if family=="volume" else CALCULATION_VERSION,FLOAT32_PRECISION,DELTA_DEFINITION if family=="price_delta" else "not_applicable")
 						complete = list(rows(f"SELECT COUNT(*) FROM {series} WHERE series_key=%s AND date_id IN ({marks(scope_ids)})", (definition.series_key, *scope_ids), f"{key} preparation"))
 						if int(complete[0][0]) != len(scope_ids):
-							raise PreparationRequired(f"{key} preparation is incomplete; run update_market_data with the required z-score windows")
+							missing = tuple(str(r[0]) for r in rows(
+								f"SELECT d.transaction_date FROM {date_table} d LEFT JOIN {series} z ON z.date_id=d.id AND z.series_key=%s WHERE d.id IN ({marks(scope_ids)}) AND z.date_id IS NULL ORDER BY d.transaction_date",
+								(definition.series_key, *scope_ids), f"{key} missing preparation dates"))
+							preview = ", ".join(missing[:10])
+							if len(missing) > 10:
+								preview += f", ... ({len(missing)-10} more; last {missing[-1]})"
+							raise PreparationRequired(
+								f"{key} preparation is incomplete for {len(missing)} of {len(scope_ids)} required sessions "
+								f"({scope[0].session_date} through {scope[-1].session_date}); missing completion metadata: [{preview}]. "
+								"Run update_market_data with the required dates and z-score windows")
 					counts: dict[int,int] = {}
 					for offset in range(0,len(candidates),batch_size):
 						batch = candidates[offset:offset+batch_size]

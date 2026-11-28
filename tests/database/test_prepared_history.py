@@ -71,6 +71,27 @@ def test_missing_global_preparation_fails_without_fetching_provider(prepared_sto
 		load(prepared_store)
 
 
+@pytest.mark.parametrize("problem", ["missing session rows", "raw_complete=0", "missing raw_revision"])
+def test_incomplete_session_error_identifies_dates_and_required_range(prepared_store, problem):
+	_,db,_,sessions,_,_ = prepared_store
+	day = sessions[2]
+	if problem == "missing session rows":
+		db.sql("DELETE FROM transaction_dates WHERE id=?", (day.sequence,))
+	elif problem == "raw_complete=0":
+		db.sql("UPDATE transaction_dates SET raw_complete=0 WHERE id=?", (day.sequence,))
+	else:
+		db.sql("UPDATE transaction_dates SET raw_revision=NULL WHERE id=?", (day.sequence,))
+	db.statements.clear()
+	with pytest.raises(PreparationRequired) as error:
+		load(prepared_store)
+	message = str(error.value)
+	assert f"required range {sessions[1].session_date} through {sessions[6].session_date} (including warmup)" in message
+	assert f"{problem}: 1 sessions [{day.session_date}]" in message
+	assert "update_market_data" in message
+	assert all(sql.lstrip().split()[0] in {"SELECT","START"} for sql,_ in db.statements)
+	assert not any("load batch" in sql or sql.startswith("SELECT date_id,ticker_id,close,") for sql,_ in db.statements)
+
+
 def test_windows_and_targets_match_manual_layout_and_use_no_later_features(prepared_store):
 	history = load(prepared_store)
 	decisions = prepared_store[4]
@@ -149,8 +170,10 @@ def test_selected_channels_require_ready_values_and_completion_but_ignore_receip
 	np.testing.assert_array_equal(window[:,:,1],[[117,103],[117,103]])
 	assert history.selection["exclusions"]["price_zscore_2"] == [29]
 	db.sql("DELETE FROM stockguidance_zscore_sessions WHERE date_id=?",(sessions[2].sequence,))
-	with pytest.raises(PreparationRequired,match="price_zscore_2"):
+	with pytest.raises(PreparationRequired,match="price_zscore_2") as error:
 		load_prepared_history(source,db,calendar,decisions,features,TargetSpec())
+	assert "1 of 4 required sessions" in str(error.value)
+	assert f"missing completion metadata: [{sessions[2].session_date}]" in str(error.value)
 
 
 @pytest.mark.parametrize("kind",[TargetKind.RETURN_ZSCORE_PER_TICKER,TargetKind.RETURN_ZSCORE_CROSS_SECTIONAL])

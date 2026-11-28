@@ -23,6 +23,24 @@ Use PyCharm's configured Python executable and its package manager. The optional
 build appropriate to the machine. CPU is used for deterministic acceptance
 fixtures; production device selection remains `auto`, `cpu` or `cuda`.
 
+Every training run writes `[training device]` diagnostics to stderr before model
+creation: the effective requested device, Python executable, PyTorch version and
+module path, compiled CUDA version, GPU visibility environment settings, selected
+device and precision, and the selection reason. Automatic selection also reports
+CUDA availability and the visible device count. If CUDA is unavailable in a
+CUDA-enabled build, an initialization probe reports the driver/runtime error.
+An explicit CPU request skips CUDA probing. These diagnostics run in the actual
+training process, so they can expose differences from an IDE terminal or another
+Python environment. JSON results remain on stdout.
+
+After the final epoch, `[training]` messages time final evaluation, metadata,
+checkpointing, and artifact export. Failures print the failing phase and traceback
+to stderr. Recommendation failures also preserve the traceback in
+`<model stem>.training-error.log` beside the requested model artifact; the JSON
+failure message remains redacted. Export validates predictions on the training
+device so CPU/CUDA rounding differences do not reject otherwise identical weights.
+The saved artifact still contains CPU float32 weights and loads on CPU.
+
 Run from the checkout without refreshing the editable installation:
 
 ```powershell
