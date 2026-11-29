@@ -10,6 +10,8 @@ from stockguidance.reporting.training import training_payload
 from stockguidance.simulation.events import SimulationEvent
 from stockguidance.simulation.result import SimulationResult
 from stockguidance.market_data.availability import AvailabilityPolicy
+from stockguidance.simulation.market_benchmarks import benchmark_metrics
+from stockguidance.simulation.prices import ExecutionFrame
 
 
 def _features_payload(features: object) -> dict[str, object]:
@@ -52,12 +54,45 @@ def eligibility_payload(eligibility: TickerEligibility, *, detailed: bool) -> di
 	return result
 
 
+def execution_frame_payload(frame: ExecutionFrame) -> dict[str, object]:
+	return {"session": frame.session.session_date.isoformat(), "ticker_ids": list(frame.ticker_ids),
+		"quotes": [{"ticker_id": item.ticker_id, "price": str(item.price), "revision": item.revision} for item in frame.quotes],
+		"issues": [{"ticker_id": item.ticker_id, "state": item.state.value} for item in frame.issues]}
+
+
+def spy_comparison_payload(result: SimulationResult) -> dict[str, object]:
+	comparison = result.spy_comparison
+	complete = comparison is not None and comparison.complete
+	strategy_return = None
+	if result.complete and result.valuations and result.valuations[-1].session.session_date == result.request.end:
+		strategy_return = result.valuations[-1].total_equity / result.request.initial_capital - 1
+	portfolios: dict[str, object] = {"buy_and_hold": None, "same_schedule": None}
+	if comparison is not None and complete:
+		for name, values in (("buy_and_hold", comparison.buy_and_hold), ("same_schedule", comparison.same_schedule)):
+			metrics = benchmark_metrics(values, result.request.initial_capital)
+			portfolios[name] = {**metrics,
+				"strategy_excess_return": None if strategy_return is None else str(strategy_return - Decimal(metrics["total_return"])),
+				"equity": [{"session": str(value.session.session_date), "total_equity": str(value.total_equity)} for value in values]}
+	evidence = [] if comparison is None else [execution_frame_payload(frame) for frame in comparison.prices.frames]
+	return {"schema": "stockguidance-spy-comparison-1", "symbol": "SPY", "complete": complete,
+		"reason": "SPY benchmark was not calculated" if comparison is None else comparison.reason,
+		"ticker_id": None if comparison is None else comparison.prices.ticker_id,
+		"missing_sessions": [] if comparison is None else list(comparison.missing_sessions),
+		"source": asdict(result.request.source), "availability_policy": result.request.availability_policy.value,
+		"start_session": str(result.request.start), "end_session": str(result.request.end),
+		"initial_capital": str(result.request.initial_capital), "fee_per_fill": str(result.request.execution.fee_per_fill),
+		"allocation_policy": result.request.allocation.policy.value,
+		"anchor_session": str(result.request.allocation.anchor_session.session_date),
+		"methodology": "Price returns; no dividends, cash interest, taxes or slippage. Buy-and-hold buys at the first evaluation close. Same-schedule invests only in SPY on the anchored allocation schedule, independently of model skips and eligibility filters, using the same fees, rounding and cash rest. End positions are marked without forced sale.",
+		"execution_evidence": evidence, "execution_revision": content_id(evidence), **portfolios}
+
+
 def simulation_payload(result: SimulationResult, *, schema: str = "stockguidance-simulation-1") -> dict[str, object]:
 	if schema not in ("stockguidance-simulation-1", "stockguidance-simulation-2"):
 		raise ValueError("Unsupported simulation report schema")
 	request = result.request
 	final = None if not result.valuations else valuation_payload(result.valuations[-1])
-	evidence = [{"session": frame.session.session_date.isoformat(), "ticker_ids":list(frame.ticker_ids), "quotes": [{"ticker_id": item.ticker_id, "price": str(item.price), "revision": item.revision} for item in frame.quotes], "issues": [{"ticker_id": item.ticker_id, "state": item.state.value} for item in frame.issues]} for frame in result.execution_frames]
+	evidence = [execution_frame_payload(frame) for frame in result.execution_frames]
 	dynamic = any(item.resolution_metadata for item in result.forecasts)
 	return {
 		"dynamic_universe":dynamic,
@@ -83,6 +118,7 @@ def simulation_payload(result: SimulationResult, *, schema: str = "stockguidance
 		"realized_trades": [{"allocation": item.allocation, **position_payload(item.position), "actual_exit_session": item.exit_session_date, "exit_price": str(item.exit_price), "net_proceeds": str(item.net_proceeds), "realized_pnl": str(item.realized_pnl), "net_return": str(item.net_return), "close_return": item.close_return, "actual_price_return": item.actual_price_return, "exited_on_time": item.exited_on_time} for item in result.trades],
 		"benchmarks": [{"entry_session": item.entry.timing.entry_session.session_date.isoformat(), "exit_session": item.entry.timing.exit_session.session_date.isoformat(), "universe_at_decision": list(item.entry.eligible_tickers), "selected_at_decision": list(item.entry.selected_tickers), "close_returns": [{"ticker_id": ticker_id, "return": value} for ticker_id, value in item.returns], "equal_weight_return": item.equal_weight_return, "selected_return": item.selected_return, "selected_percentiles": [{"ticker_id": ticker_id, "percentile": percentile} for ticker_id, percentile in item.selected_percentiles], "complete": item.complete} for item in result.benchmarks],
 		"benchmark_policy": "decision_eligible_universe_close_T_to_close_T_plus_1_strict_lower_percentiles_no_missing_outcome_redistribution",
+		"spy_comparison": spy_comparison_payload(result),
 		"prediction_cache": "disabled",
 		"execution_audit_cutoff": result.execution_audit_cutoff.isoformat(), "execution_evidence": evidence,
 		"execution_revision": content_id({"source": asdict(request.source), "audit_cutoff": result.execution_audit_cutoff.isoformat(), "frames": evidence}),
@@ -96,4 +132,12 @@ def render_simulation(result: SimulationResult) -> str:
 		lines.append(f"Marked equity: {value.total_equity}; current marks: {value.marks_current}")
 		lines.extend(f"{item.name}: cash={item.available_cash}; resting={item.resting_proceeds}; positions={item.positions_value}; equity={item.equity}; realized_pnl={item.realized_pnl}" for item in value.allocations)
 	lines.append(f"Realized trades: {len(result.trades)}; end positions: {sum(len(item.positions) for item in result.final.allocations)}")
+	spy = spy_comparison_payload(result)
+	for name in ("buy_and_hold", "same_schedule"):
+		values = spy[name]
+		if isinstance(values, dict):
+			excess = "unavailable" if values["strategy_excess_return"] is None else f"{Decimal(str(values['strategy_excess_return'])) * 100:+.2f} percentage points"
+			lines.append(f"SPY {name.replace('_', ' ')}: equity={values['final_equity']}; return={Decimal(str(values['total_return'])):.2%}; strategy excess={excess}")
+	if not spy["complete"]:
+		lines.append(f"SPY comparison unavailable: {spy['reason']}")
 	return "\n".join(lines)

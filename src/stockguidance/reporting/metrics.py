@@ -4,6 +4,7 @@ from decimal import Decimal
 from stockguidance.market_data.identity import content_id, mapping
 from stockguidance.portfolio.serialization import decimal_text
 from stockguidance.reporting.documents import ReportDocument, ReportKind, object_rows
+from stockguidance.reporting.market_benchmarks import spy_metrics
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,11 @@ class SimulationSummary:
 	successful: bool
 	complete: bool
 	marks_current: bool
+	spy_complete: bool = False
+	spy_buy_and_hold_return: Decimal | None = None
+	spy_buy_and_hold_excess_return: Decimal | None = None
+	spy_same_schedule_return: Decimal | None = None
+	spy_same_schedule_excess_return: Decimal | None = None
 
 	def payload(self) -> dict[str, object]:
 		return {name: str(value) if isinstance(value, Decimal) else value for name, value in asdict(self).items()}
@@ -43,7 +49,13 @@ def simulation_summary(document: ReportDocument) -> SimulationSummary:
 		drawdown = max(drawdown, (peak - equity) / peak)
 	final = decimal_text(values[-1]["total_equity"])
 	positions = sum(len(object_rows(row["positions"])) for row in object_rows(final_state["allocations"]))
-	return SimulationSummary(str(document.path), str(fields["model_policy"]), str(mapping(fields["allocation"])["policy"]), initial, final, final / initial - 1, drawdown, len(object_rows(fields["realized_trades"])), positions, fields["successful"] is True, fields["complete"] is True, values[-1]["marks_current"] is True)
+	spy = spy_metrics(fields)
+	return SimulationSummary(str(document.path), str(fields["model_policy"]), str(mapping(fields["allocation"])["policy"]), initial, final, final / initial - 1, drawdown, len(object_rows(fields["realized_trades"])), positions, fields["successful"] is True, fields["complete"] is True, values[-1]["marks_current"] is True,
+		spy_complete=spy["spy_complete"] is True,
+		spy_buy_and_hold_return=None if spy["spy_buy_and_hold_return"] is None else Decimal(str(spy["spy_buy_and_hold_return"])),
+		spy_buy_and_hold_excess_return=None if spy["spy_buy_and_hold_excess_return"] is None else Decimal(str(spy["spy_buy_and_hold_excess_return"])),
+		spy_same_schedule_return=None if spy["spy_same_schedule_return"] is None else Decimal(str(spy["spy_same_schedule_return"])),
+		spy_same_schedule_excess_return=None if spy["spy_same_schedule_excess_return"] is None else Decimal(str(spy["spy_same_schedule_excess_return"])))
 
 
 def comparison_identity(document: ReportDocument) -> str:

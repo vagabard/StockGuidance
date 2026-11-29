@@ -108,6 +108,48 @@ unavailable; a missing selected outcome also invalidates the selected mean.
 There is no survivor-only redistribution. A final entry's future benchmark
 remains unavailable as an expected end boundary.
 
+### SPY portfolio comparison
+
+Every simulation report also contains `spy_comparison`, with two independently
+accounted SPY portfolios:
+
+- `buy_and_hold` invests the initial capital at the first evaluation close and
+  holds through the last close.
+- `same_schedule` invests only in SPY using the simulation's allocation policy,
+  original anchor, independent subportfolios, and next-session cash rest. It
+  follows the scheduled opportunities independently of model skips and stock
+  eligibility filters. Both alternating sessions and staggered halves are
+  supported.
+
+Both use the same initial capital, fill fees, fractional-share precision and
+cent rounding as the strategy. Final positions are retained and marked, without
+a forced exit or a return from a later session. Returns are price returns in the
+source's adjustment convention; dividends, cash interest, taxes and slippage
+are excluded. A five-session window has four close-to-close intervals for
+buy-and-hold; neither benchmark earns the move before the first entry close.
+
+SPY is resolved by symbol in the configured historical source. Prepared SPY
+prices are reused when already loaded; otherwise only the evaluation closes
+are read separately. This does not add SPY to the training/model universe or
+require feature warmup for SPY. Benchmark quotes, revisions, missing sessions,
+daily equity, final equity, total return, maximum drawdown and the strategy's
+excess return are saved in the report. Offline replay uses that saved evidence
+and recalculates the schedule benchmark if the schedule changes.
+
+Missing or unprepared SPY data makes the comparison explicitly unavailable,
+with no partial-period return. It does not change the strategy's success or
+completeness status. An incomplete strategy does not claim an excess return.
+No benchmark read downloads prices, updates the database, or reconstructs
+overwritten historical revisions.
+
+The reports GUI shows a Strategy vs SPY table and equity overlay. Simulation
+group summaries include mean benchmark returns, mean excess returns, beat
+counts, and paired/excluded trial counts. These averages use only trials where
+both the strategy and SPY comparison completed; the strategy mean on that same
+paired subset is shown alongside them. Sweep children retain their separate
+parameter-set summaries. Returns and excess returns in JSON are fractions;
+GUI returns are percentages and return differences are percentage points.
+
 ## Commands and configuration
 
 The recommendation-style command trains once on a date window, automatically

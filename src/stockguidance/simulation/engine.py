@@ -17,9 +17,10 @@ from stockguidance.simulation.execution import RealizedTrade, fill_orders, sell_
 from stockguidance.simulation.prices import ExecutionPriceSource
 from stockguidance.simulation.result import SimulationResult
 from stockguidance.simulation.score_source import DecisionUnavailable, ScoreSource
+from stockguidance.simulation.market_benchmarks import SpyPrices, compare_spy
 
 
-def simulate(request: SimulationRequest, boundary: HistoryBoundary, calendar: SessionCalendar, scores: ScoreSource, prices: ExecutionPriceSource) -> SimulationResult:
+def simulate(request: SimulationRequest, boundary: HistoryBoundary, calendar: SessionCalendar, scores: ScoreSource, prices: ExecutionPriceSource, *, spy_prices: SpyPrices | None = None) -> SimulationResult:
 	boundary.validate_for(request.source, calendar)
 	if request.start < boundary.history_start or request.allocation.anchor_session != calendar.session(request.allocation.anchor_session.session_date) or prices.source != request.source:
 		raise ValueError("Simulation history, allocation anchor or execution source differs")
@@ -97,4 +98,5 @@ def simulate(request: SimulationRequest, boundary: HistoryBoundary, calendar: Se
 		valuations.append(valuation)
 		events.append(SimulationEvent(EventKind.MARK, session.closes_at, session, "Cash plus resting proceeds plus marked positions; stale marks remain explicit", amount=valuation.total_equity, portfolio=state))
 	benchmarks.extend(evaluate_benchmark(item, None, request.target) for item in pending)
-	return SimulationResult(request, scores.policy, calendar.version, initial, state, tuple(events), tuple(plans), tuple(forecasts), tuple(valuations), tuple(trades), tuple(benchmarks), scores.training_runs, tuple(frames), prices.audit_cutoff)
+	result = SimulationResult(request, scores.policy, calendar.version, initial, state, tuple(events), tuple(plans), tuple(forecasts), tuple(valuations), tuple(trades), tuple(benchmarks), scores.training_runs, tuple(frames), prices.audit_cutoff)
+	return replace(result, spy_comparison=compare_spy(result, calendar, spy_prices))

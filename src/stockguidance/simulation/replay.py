@@ -31,10 +31,24 @@ from stockguidance.simulation.prices import ExecutionFrame, ExecutionPriceSource
 from stockguidance.simulation.score_source import DecisionForecast, DecisionUnavailable, ScoreSource
 from stockguidance.training.result import TrainingResult
 from stockguidance.targets.construction import TargetValues
+from stockguidance.simulation.market_benchmarks import SpyPrices
 
 
 class ReplayCoverageError(ValueError):
 	"""Saved evidence does not cover the requested replay scope."""
+
+
+def saved_spy_prices(report: Mapping[str, object], source: SourceIdentity, calendar: SessionCalendar) -> SpyPrices | None:
+	value = report.get("spy_comparison")
+	if not isinstance(value, dict):
+		return None
+	ticker_id = value.get("ticker_id")
+	frames = value.get("execution_evidence")
+	if not isinstance(ticker_id, int) or not frames:
+		return SpyPrices(reason=str(value.get("reason") or "Saved SPY benchmark evidence is unavailable"))
+	prices = SavedExecutionPrices.from_report({"execution_evidence": frames,
+		"execution_audit_cutoff": report["execution_audit_cutoff"]}, source, calendar, (ticker_id,))
+	return SpyPrices(ticker_id, prices.frames)
 
 
 def _text(value: object, name: str) -> str:

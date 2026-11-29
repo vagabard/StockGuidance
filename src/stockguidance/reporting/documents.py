@@ -53,6 +53,11 @@ def load_report(path: Path) -> ReportDocument:
 	if kind is not ReportKind.TRAINING:
 		_validate_model_semantics(fields)
 		if kind in (ReportKind.SIMULATION, ReportKind.SIMULATION_V2):
+			from stockguidance.reporting.market_benchmarks import validate_spy_comparison
+			try:
+				validate_spy_comparison(fields)
+			except ArithmeticError as error:
+				raise ValueError("Invalid SPY comparison financial value") from error
 			allocation = mapping(fields["allocation"])
 			AllocationPolicy(str(allocation["policy"]))
 			CashRestRule(str(allocation["cash_rest"]))

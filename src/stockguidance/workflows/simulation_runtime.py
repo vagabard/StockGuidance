@@ -34,6 +34,7 @@ from stockguidance.targets.specification import TargetSpec
 from stockguidance.database.prepared_history import load_prepared_history
 from stockguidance.datasets.prepared import PreparedLiquidity
 from stockguidance.market_data.availability import AvailabilityPolicy
+from stockguidance.database.spy_prices import load_spy_prices
 from stockguidance.workflows.simplified_readiness import (
 	SimplifiedCloseRepository,
 	SimplifiedEligibilityRepository,
@@ -110,7 +111,8 @@ def _target_simulation(configuration: SimulationConfiguration, arguments: Simula
 	closes = history
 	signals = HistoricalSignals(boundary, calendar, configuration.publication, closes, PreparedLiquidity(history), AvailabilityPolicy.CURRENT_PREPARED)
 	scores = _score_source(arguments, configuration, signals, training_decisions)
-	return replace(simulate(request, boundary, calendar, scores, RepositoryExecutionPrices(boundary, closes, configuration.audit_cutoff)), data_preparation={"selection":history.selection,"timings":history.timings})
+	spy = load_spy_prices(source, connect, names, boundary, calendar, request.start, request.end, configuration.audit_cutoff, history=history)
+	return replace(simulate(request, boundary, calendar, scores, RepositoryExecutionPrices(boundary, closes, configuration.audit_cutoff), spy_prices=spy), data_preparation={"selection":history.selection,"timings":history.timings})
 
 
 def _assemble_and_simulate(configuration: SimulationConfiguration, arguments: SimulationOptions) -> SimulationResult:
@@ -149,7 +151,8 @@ def _assemble_and_simulate(configuration: SimulationConfiguration, arguments: Si
 		settings = configuration.retraining
 		training_decisions = tuple(DecisionTiming(calendar.shift(session, -1), session, calendar.shift(session, 1), session.closes_at - settings.decision_lead) for session in calendar.sessions(settings.start, settings.end))
 	scores = _score_source(arguments, configuration, signals, training_decisions)
-	return simulate(request, boundary, calendar, scores, RepositoryExecutionPrices(boundary, closes, configuration.audit_cutoff))
+	spy = load_spy_prices(configuration.source, connect, names, boundary, calendar, request.start, request.end, configuration.audit_cutoff, repository=closes)
+	return simulate(request, boundary, calendar, scores, RepositoryExecutionPrices(boundary, closes, configuration.audit_cutoff), spy_prices=spy)
 
 
 def _run_settings(configuration: SimulationConfiguration, arguments: SimulationOptions) -> dict[str, object]:

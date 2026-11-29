@@ -459,6 +459,7 @@ def run_view(inspection: RunInspection) -> dict[str, object]:
 		"trades": fields.get("realized_trades", results.get("trades", [])),
 		"equity": fields.get("equity", results.get("equity", [])),
 		"benchmarks": fields.get("benchmarks", results.get("benchmarks", [])),
+		"spy_comparison": fields.get("spy_comparison"),
 		"performance": None if inspection.performance is None else inspection.performance.to_mapping(),
 		"failure": None if manifest.failure is None else manifest.failure.to_mapping(),
 		"incomplete_report": None if manifest.incomplete_report is None else dict(manifest.incomplete_report),

@@ -11,6 +11,7 @@ from stockguidance.simulation.events import EventKind, SimulationEvent
 from stockguidance.simulation.execution import RealizedTrade
 from stockguidance.simulation.score_source import DecisionForecast
 from stockguidance.simulation.prices import ExecutionFrame
+from stockguidance.simulation.market_benchmarks import SpyComparison
 from stockguidance.training.result import TrainingResult
 
 
@@ -31,6 +32,7 @@ class SimulationResult:
 	execution_frames: tuple[ExecutionFrame, ...]
 	execution_audit_cutoff: datetime
 	data_preparation: dict[str, object] | None = None
+	spy_comparison: SpyComparison | None = None
 
 	@property
 	def successful(self) -> bool:

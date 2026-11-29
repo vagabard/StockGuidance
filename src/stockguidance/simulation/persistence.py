@@ -1,6 +1,7 @@
 """Saved simulation attempts and explicit offline replay/rerun services."""
 
 from dataclasses import asdict, replace
+from decimal import Decimal
 import json
 from pathlib import Path
 from typing import Mapping
@@ -11,6 +12,7 @@ from stockguidance.market_data.history import HistoryBoundary
 from stockguidance.market_data.identity import encode_json, mapping
 from stockguidance.portfolio.policy import AllocationPolicy
 from stockguidance.reporting.simulation import simulation_payload
+from stockguidance.reporting.market_benchmarks import spy_metrics
 from stockguidance.runs.contracts import ReportState, RunConfig, RunOperation
 from stockguidance.runs.service import RunDirectoryService, RunHandle
 from stockguidance.runs.groups import save_group
@@ -18,7 +20,8 @@ from stockguidance.simulation.configuration import SimulationRequest
 from stockguidance.simulation.engine import simulate
 from stockguidance.simulation.orchestration import PairedSimulation, simulate_paired
 from stockguidance.simulation.prices import ExecutionPriceSource
-from stockguidance.simulation.replay import SavedExecutionPrices, SavedScoreSource
+from stockguidance.simulation.replay import SavedExecutionPrices, SavedScoreSource, saved_spy_prices
+from stockguidance.simulation.market_benchmarks import SpyPrices
 from stockguidance.simulation.result import SimulationResult
 from stockguidance.simulation.score_source import ScoreSource
 
@@ -71,7 +74,8 @@ def _sections(result: SimulationResult, report: Mapping[str, object]) -> dict[st
 			"metrics": {"successful": result.successful, "complete": result.complete,
 				"initial_capital": str(result.request.initial_capital),
 				"total_return": None if not result.valuations else str(result.valuations[-1].total_equity / result.request.initial_capital - 1),
-				"final_equity": None if not result.valuations else str(result.valuations[-1].total_equity), "training_runs": len(result.training_runs)},
+				"final_equity": None if not result.valuations else str(result.valuations[-1].total_equity), "training_runs": len(result.training_runs),
+				**{key: str(value) if isinstance(value, Decimal) else value for key, value in spy_metrics(dict(report)).items()}},
 			"reports": {"path": "reports/simulation.json", "schema": report["schema"]},
 			"trades": report["realized_trades"], "equity": report["equity"], "benchmarks": report["benchmarks"],
 		},
@@ -139,7 +143,7 @@ def replay_saved_simulation(
 	try:
 		scores = SavedScoreSource(report, updated, calendar)
 		prices = SavedExecutionPrices.from_report(report, updated.source, calendar, updated.features.ticker_ids)
-		result = simulate(updated, boundary, calendar, scores, prices)
+		result = simulate(updated, boundary, calendar, scores, prices, spy_prices=saved_spy_prices(report, updated.source, calendar))
 		persist_simulation_result(service, handle, result)
 		save_group(service, group, finalize=True)
 		return result
@@ -163,6 +167,7 @@ def rerun_pinned_simulation(
 	*,
 	data_revision: str | None = None,
 	re_resolved: bool = False,
+	spy_prices: SpyPrices | None = None,
 ) -> SimulationResult:
 	"""Run a new child with the parent's resolved dates and explicit data choice."""
 	parent = service.validate(parent_run_id)
@@ -173,7 +178,7 @@ def rerun_pinned_simulation(
 	handle = service.create(RunConfig(RunOperation.TRIAL, settings, group.run_id), run_id="trial1")
 	service.start(handle.run_id)
 	try:
-		result = simulate(request, boundary, calendar, scores, prices)
+		result = simulate(request, boundary, calendar, scores, prices, spy_prices=spy_prices)
 		persist_simulation_result(service, handle, result)
 		save_group(service, group, finalize=True)
 		return result
@@ -193,12 +198,13 @@ def persist_paired_simulation(
 	calendar: SessionCalendar,
 	scores: ScoreSource,
 	prices: ExecutionPriceSource,
+	*, spy_prices: SpyPrices | None = None,
 ) -> PairedSimulation:
 	"""Persist one immutable comparison parent and two independent children."""
 	parent = service.create(RunConfig(RunOperation.SWEEP, simulation_settings(request, "paired_schedules")))
 	service.start(parent.run_id)
 	try:
-		paired = simulate_paired(request, boundary, calendar, scores, prices)
+		paired = simulate_paired(request, boundary, calendar, scores, prices, spy_prices=spy_prices)
 		child_ids: list[str] = []
 		for name, result in (("alternate_sessions", paired.alternate_sessions), ("staggered_halves", paired.staggered_halves)):
 			child = _start_child(service, RunOperation.SIMULATION, simulation_settings(result.request, "paired_schedule") | {"paired_parent": parent.run_id, "schedule": name}, parent.run_id)

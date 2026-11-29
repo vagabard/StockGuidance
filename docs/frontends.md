@@ -268,6 +268,12 @@ shown as a difference but does not make paired schedule charts incompatible.
 Training MAE retains its in-sample label and is not presented as unbiased
 evaluation; transformed targets retain their declared score units.
 
+Simulation reports also show Strategy vs SPY: buy-and-hold and the same anchored
+trading schedule, with final equity, returns, drawdown, excess returns and an
+equity overlay. Missing SPY data is shown as unavailable. Parent tables show
+paired SPY averages and counts for date/seed trials; see
+[SPY comparison methodology](simulation.md#spy-portfolio-comparison).
+
 Exit 0 means successful completion; 1 means required execution/storage/reporting
 failure; 2 means invalid arguments/configuration or an incomplete simulation.
 Update/validation additionally use 2 for incomplete/unverified coverage.

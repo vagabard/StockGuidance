@@ -13,6 +13,7 @@ def save_group(service: RunDirectoryService, handle: RunHandle, *, finalize: boo
 	children = service.children(handle.run_id, include_invalid=True)
 	rows: list[dict[str, object]] = []
 	returns: list[Decimal] = []
+	paired: list[dict[str, object]] = []
 	for child in children:
 		manifest = child.manifest
 		if manifest is None:
@@ -28,19 +29,29 @@ def save_group(service: RunDirectoryService, handle: RunHandle, *, finalize: boo
 		rows.append(row)
 		if manifest.status is RunStatus.COMPLETED and manifest.report_state is not ReportState.INCOMPLETE and metrics.get("total_return") is not None:
 			returns.append(Decimal(str(metrics["total_return"])))
+			if metrics.get("spy_complete") is True and all(metrics.get(f"spy_{name}_excess_return") is not None for name in ("buy_and_hold", "same_schedule")):
+				paired.append(metrics)
 	counts = {status.value: sum(child.manifest is not None and child.manifest.status is status for child in children) for status in RunStatus}
 	counts["failed"] += sum(child.manifest is None for child in children)
 	complete = bool(children) and all(child.manifest is not None and child.manifest.status is RunStatus.COMPLETED and child.manifest.report_state is not ReportState.INCOMPLETE for child in children)
-	metrics = {"successful": counts["failed"] == 0, "complete": complete, "counts": counts,
+	aggregate_metrics: dict[str, object] = {"successful": counts["failed"] == 0, "complete": complete, "counts": counts,
 		"completed_returns": len(returns), "mean_return": None if not returns else str(mean(returns)),
 		"median_return": None if not returns else str(median(returns)),
 		"minimum_return": None if not returns else str(min(returns)), "maximum_return": None if not returns else str(max(returns)),
 		"positive_returns": sum(value > 0 for value in returns)}
+	spy: dict[str, object] = {"paired_trials": len(paired), "excluded_trials": len(returns) - len(paired),
+		"mean_strategy_return": None if not paired else str(mean(Decimal(str(row["total_return"])) for row in paired))}
+	for name in ("buy_and_hold", "same_schedule"):
+		for suffix in ("return", "excess_return"):
+			key = f"spy_{name}_{suffix}"
+			spy[f"mean_{name}_{suffix}"] = None if not paired else str(mean(Decimal(str(row[key])) for row in paired))
+		spy[f"beats_{name}"] = sum(Decimal(str(row[f"spy_{name}_excess_return"])) > 0 for row in paired)
+	aggregate_metrics["spy_comparison"] = spy
 	report: dict[str, object] = {"schema": "stockguidance-run-group-1", "run_id": handle.run_id,
-		"operation": service.read(handle.run_id).operation.value, **metrics, "children": rows,
+		"operation": service.read(handle.run_id).operation.value, **aggregate_metrics, "children": rows,
 		"aggregation": "Independent completed trials; returns are not compounded. Sweep children each summarize one parameter set."}
 	atomic_write(handle.reports_directory / "group.json", encode_json(report))
-	service.update_sections(handle.run_id, sections={"results": {"metrics": metrics, "reports": {"path": "reports/group.json", "schema": report["schema"]}}})
+	service.update_sections(handle.run_id, sections={"results": {"metrics": aggregate_metrics, "reports": {"path": "reports/group.json", "schema": report["schema"]}}})
 	if finalize:
 		if counts["failed"]:
 			service.fail(handle.run_id, stage="children", code="child_failure", message="One or more child runs failed; inspect their manifests")

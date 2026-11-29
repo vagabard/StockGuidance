@@ -4,6 +4,7 @@ from stockguidance.reporting.documents import ReportKind, load_report
 from stockguidance.reporting.inspection import compare_saved_runs, inspect_saved_run, list_saved_runs
 from stockguidance.reporting.metrics import compare_simulations
 from stockguidance.reporting.groups import group_rows
+from stockguidance.reporting.market_benchmarks import spy_comparison_rows, spy_equity_overlay
 from stockguidance.runs.contracts import RunOperation, RunStatus
 from stockguidance.runs.service import RunDirectoryService
 
@@ -18,6 +19,24 @@ def _show_performance(st: object, document: object) -> None:
 	if performance is None:
 		return
 	dataframe = getattr(st, "dataframe", None)
+	spy = getattr(document, "payload").get("spy_comparison")
+	if isinstance(spy, dict):
+		subheader = getattr(st, "subheader", None)
+		if callable(subheader):
+			subheader("Strategy vs SPY")
+		if spy.get("complete") is True:
+			if callable(dataframe):
+				dataframe(spy_comparison_rows(getattr(document, "payload")))
+			chart = getattr(st, "line_chart", None)
+			if callable(chart):
+				chart(spy_equity_overlay(getattr(document, "payload")), x="session", y=["Strategy", "SPY buy-and-hold", "SPY same schedule"])
+		else:
+			info = getattr(st, "info", None)
+			if callable(info):
+				info(f"SPY comparison unavailable: {spy.get('reason')}. Missing sessions: {', '.join(spy.get('missing_sessions', []))}")
+		write = getattr(st, "write", None)
+		if callable(write):
+			write(spy.get("methodology"))
 	if callable(dataframe):
 		dataframe(list(performance.equity))
 		dataframe(list(performance.subportfolios))

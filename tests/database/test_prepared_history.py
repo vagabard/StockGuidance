@@ -54,6 +54,69 @@ def test_select_then_stream_is_read_only_and_batches_do_not_change_values(prepar
 	assert len([q for q in b.timings["queries"] if "load batch" in q["name"]]) == 1
 
 
+def test_simulation_spy_comparison_loads_only_evaluation_closes_outside_model_universe(prepared_store,tmp_path,monkeypatch,capsys):
+	import json
+	from stockguidance.cli import simulate as cli
+	from stockguidance.database.table_names import load_table_names
+	from stockguidance.workflows import flexible_recommendation, flexible_simulation, simulation_runtime
+	source,db,calendar,sessions,decisions,features = prepared_store
+	source.database_config.write_text(json.dumps({"host":"fixture","database":"fixture","user":"fixture","password":""}),encoding="utf-8")
+	for module in (flexible_recommendation,flexible_simulation,simulation_runtime):
+		monkeypatch.setattr(module,"source_from_database",lambda *args:(source,load_table_names()))
+		monkeypatch.setattr(module,"MySQLConnectionFactory",lambda:db)
+	db.sql("INSERT INTO ticker_symbol (id,label) VALUES (?,?)",(99,"SPY"))
+	# No training/warmup observations exist for SPY: it is a benchmark only.
+	for session,price in zip(sessions[-5:],(100,110,120,90,150),strict=True):
+		db.sql("INSERT INTO raw_stock_data (ticker_id,date_id,open,close,volume,transactions,state_id) VALUES (?,?,?,?,?,?,1)",(99,session.sequence,price,price,100,100))
+	config = tmp_path / "configuration.json"
+	config.write_text(json.dumps({"features":{"lookback_sessions":1},"tickers":["T3","T17"],"training":{"epochs":1,"device":"cpu"},"model":{"hidden_widths":[]}}),encoding="utf-8")
+	db.statements.clear()
+	assert cli.main(["--config",str(config),"--start-date","2024-07-02","--end-date","2024-07-07","--simulation-period","5d","--top-k","1","--runs-root",str(tmp_path / "runs")]) == 0
+	report = json.loads(capsys.readouterr().out)
+	assert report["features"]["ticker_ids"] == [3,17]
+	assert report["spy_comparison"]["complete"]
+	assert report["spy_comparison"]["ticker_id"] == 99
+	assert report["spy_comparison"]["buy_and_hold"]["final_equity"] == "1500.00"
+	assert len(report["spy_comparison"]["execution_evidence"]) == 5
+	assert all(sql.lstrip().split()[0] in {"SELECT","START"} for sql,_ in db.statements)
+
+
+@pytest.mark.parametrize("problem",["missing","invalid","unprepared"])
+def test_spy_loader_marks_missing_or_unprepared_data_unavailable(prepared_store,problem):
+	from stockguidance.database.spy_prices import load_spy_prices
+	from stockguidance.database.table_names import load_table_names
+	from stockguidance.market_data.history import HistoryBoundary,HistoryProvenance
+	source,db,calendar,sessions,decisions,features = prepared_store
+	history = load(prepared_store)
+	db.sql("INSERT INTO ticker_symbol (id,label) VALUES (?,?)",(99,"SPY"))
+	for session in sessions:
+		db.sql("INSERT INTO raw_stock_data (ticker_id,date_id,open,close,volume,transactions,state_id) VALUES (?,?,?,?,?,?,1)",(99,session.sequence,100,100,100,100))
+	if problem == "missing": db.sql("DELETE FROM raw_stock_data WHERE ticker_id=99 AND date_id=?",(sessions[4].sequence,))
+	elif problem == "invalid": db.sql("UPDATE raw_stock_data SET state_id=2 WHERE ticker_id=99 AND date_id=?",(sessions[4].sequence,))
+	else: db.sql("UPDATE transaction_dates SET raw_complete=0 WHERE id=?",(sessions[4].sequence,))
+	cutoff = sessions[-1].closes_at
+	boundary = HistoryBoundary(source.identity,calendar.calendar_id,sessions[0].session_date,HistoryProvenance.EXPLICIT_BOUNDARY,"fixture",cutoff)
+	prices = load_spy_prices(source,db,load_table_names(),boundary,calendar,sessions[3].session_date,sessions[-1].session_date,cutoff,history=history)
+	assert prices.ticker_id == 99 and prices.reason is None
+	frame = next(frame for frame in prices.frames if frame.session == sessions[4])
+	assert not frame.quotes and frame.issues
+
+
+def test_spy_loader_reuses_prepared_history_without_database_reads(prepared_store):
+	from stockguidance.database.spy_prices import load_spy_prices
+	from stockguidance.database.table_names import load_table_names
+	from stockguidance.market_data.history import HistoryBoundary,HistoryProvenance
+	source,db,calendar,sessions,decisions,features = prepared_store
+	db.sql("UPDATE ticker_symbol SET label='SPY' WHERE id=17")
+	history = load(prepared_store,extra_sessions=sessions)
+	cutoff = sessions[-1].closes_at
+	boundary = HistoryBoundary(source.identity,calendar.calendar_id,sessions[0].session_date,HistoryProvenance.EXPLICIT_BOUNDARY,"fixture",cutoff)
+	db.statements.clear()
+	prices = load_spy_prices(source,db,load_table_names(),boundary,calendar,sessions[3].session_date,sessions[-1].session_date,cutoff,history=history)
+	assert prices.ticker_id == 17 and len(prices.frames) == len(sessions[3:])
+	assert not db.statements
+
+
 def test_gaps_in_warmup_simulation_or_labels_exclude_ticker_and_repairs_count(prepared_store):
 	source,db,calendar,sessions,decisions,features = prepared_store
 	db.sql("DELETE FROM raw_stock_data WHERE ticker_id=29 AND date_id=?",(sessions[1].sequence,))
