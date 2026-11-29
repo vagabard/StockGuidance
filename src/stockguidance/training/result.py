@@ -4,6 +4,7 @@ from enum import StrEnum
 
 from stockguidance.artifacts.contracts import ArtifactReference
 from stockguidance.market_data.availability import AvailabilityPolicy
+from stockguidance.training.timing import LoopTiming
 
 
 class EvaluationKind(StrEnum):
@@ -20,6 +21,7 @@ class EpochMetrics:
 	training_rmse: float | None = None
 	non_tied_pair_count: int = 0
 	ordering_accuracy: float | None = None
+	timing: LoopTiming | None = None
 
 
 @dataclass(frozen=True)
@@ -67,3 +69,6 @@ class TrainingResult:
 	target_metric_units: str = "fractional_return"
 	objective_loss_units: str = "target_units"
 	data_preparation: dict[str, object] | None = None
+	final_training_timing: LoopTiming | None = None
+	evaluation_timing: LoopTiming | None = None
+	batch_storage: dict[str,object] | None = None

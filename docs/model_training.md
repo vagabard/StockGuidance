@@ -41,6 +41,74 @@ failure message remains redacted. Export validates predictions on the training
 device so CPU/CUDA rounding differences do not reject otherwise identical weights.
 The saved artifact still contains CPU float32 weights and loads on CPU.
 
+Every epoch also prints `[training timing]` totals for batch loading, device
+transfers, forward inference, loss and ranking metrics, backward propagation,
+gradient checks, and optimizer work. The report's `epochs[].timing` retains these
+measurements, batch/sample counts, and total wall time. Final training and holdout
+evaluation have the same breakdown, saved under `final_training_timing` and
+`evaluation_timing`.
+
+`stage_seconds` measures host wall time: batch loading includes iterator startup,
+waiting for the next batch, case construction, and collation. With workers it
+measures the wait observed by the training process, not total worker CPU time.
+Forward time includes finite input/output checks; loss time includes ranking
+metrics even for MAE. Gradient checks include scaler unscaling and finite checks.
+`other_seconds` covers loop bookkeeping, timing overhead, and final completion
+waiting. `completion_wait_seconds` is part of `other_seconds`.
+
+CUDA runs additionally use CUDA events on the current stream, synchronized at
+loop boundaries rather than after every phase. `cuda_stage_seconds` measures
+elapsed stream time, including host dispatch gaps within a stage. Host and CUDA
+times can overlap and must not be added together. The existing numerical checks
+and metric scalar reads can themselves synchronize CUDA. Timing adds some event
+and boundary synchronization overhead.
+
+CUDA training now defaults to preparing resident inputs and mature targets once
+per fit and reusing them for every epoch and final evaluation. Stored channels,
+raw volume, and log-close features with identity input preprocessing use shared
+GPU history plus overlapping `unfold` window views. Training and holdout windows
+share the same uploaded history. Chronological batches slice those tensors;
+shuffled batches gather rows on the GPU and transfer only small row indices.
+Derived features, nonidentity input normalization, nonadjacent decisions, and
+legacy sample datasets instead build completed cases once in bounded CPU chunks
+and cache the float32 cases on the GPU. Labels use the existing float64 target
+and normalization calculations before casting, preserving label semantics.
+
+The training settings `batch_storage` (`auto`, `streaming`, or `gpu`) and optional
+positive `gpu_data_max_bytes` control this behavior. `auto` uses CPU streaming for
+CPU training. For CUDA, it limits resident data plus shuffled-batch scratch to
+25% of currently free GPU memory, or the configured byte maximum if smaller.
+The rest is reserved for the model, optimizer, activations, and metrics. This is
+a conservative allowance, not a guarantee against a later training OOM. An
+oversized cache or allocation OOM falls back to streaming before fitting; forced
+`gpu` mode reports the failure instead. `streaming` preserves the previous loader.
+Resident mode does not use CPU worker processes or pinned batch buffers.
+
+`[training data]` logs and the report's `batch_storage` record show the chosen
+mode, estimated data/scratch bytes, budget, preparation time, and fallback reason.
+Final training evaluation reuses the same cache; holdout labels remain separate
+and only mature, eligible cases are included. Preprocessing is still fitted
+exclusively on training samples. Sampler order and generator consumption match
+the previous loader, including checkpoint resume. Storage settings do not change
+checkpoint identities. Model operations may still copy noncontiguous views.
+
+For example, add `"batch_storage": "streaming"` to `training` for a baseline,
+or `"batch_storage": "gpu", "gpu_data_max_bytes": 1073741824` to require GPU
+residency with a maximum one-GiB data allowance. The default `auto` needs no JSON
+change. The read-only synthetic benchmark below isolates case construction and
+transfer from model fitting:
+
+```powershell
+& .\.venv\Scripts\python.exe tools/benchmark_resident_batches.py --tickers 8241 --cases 252 --lookback 20
+```
+
+On the RTX 5070 Ti with PyTorch 2.11.0/cu128, five synthetic epochs with those
+dimensions took 0.488 seconds per epoch for the old construction/transfer path
+and 0.00057 seconds for resident slices. Resident preparation took 0.363 seconds
+and used 17,998,344 bytes. Inputs and targets matched exactly after float32
+conversion. These measurements exclude model fitting, losses, and metrics, so
+they do not establish an equivalent improvement in total training time.
+
 Run from the checkout without refreshing the editable installation:
 
 ```powershell

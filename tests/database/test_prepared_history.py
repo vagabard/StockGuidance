@@ -235,6 +235,71 @@ def test_target_simulation_reuses_bulk_history_and_never_updates(prepared_store,
 	assert len([sql for sql,_ in db.statements if sql.startswith("SELECT date_id,ticker_id,close,")]) == 1
 
 
+def test_flexible_train_and_existing_model_simulations_use_database_selection(prepared_store, tmp_path, monkeypatch, capsys):
+	import json
+	from stockguidance.cli import simulate as cli
+	from stockguidance.database.table_names import load_table_names
+	from stockguidance.workflows import flexible_recommendation, flexible_simulation, simulation_runtime
+	source, db, calendar, sessions, decisions, features = prepared_store
+	source.database_config.write_text(json.dumps({"host": "fixture", "database": "fixture", "user": "fixture", "password": ""}), encoding="utf-8")
+	for module in (flexible_recommendation, flexible_simulation, simulation_runtime):
+		monkeypatch.setattr(module, "source_from_database", lambda *args: (source, load_table_names()))
+		monkeypatch.setattr(module, "MySQLConnectionFactory", lambda: db)
+	settings = tmp_path / "settings.json"
+	settings.write_text(json.dumps({"features": {"lookback_sessions": 1}, "training": {"epochs": 1, "device": "cpu"}, "model": {"hidden_widths": []}}), encoding="utf-8")
+	common = ["--runs-root", str(tmp_path / "saved"), "--top-k", "1"]
+	assert cli.main(["--config", str(settings), "--start-date", "2024-07-02", "--end-date", "2024-07-07", "--simulation-period", "5d", *common]) == 0
+	fresh = json.loads(capsys.readouterr().out)
+	assert fresh["features"]["ticker_ids"] == [3,17,29]
+	assert len(fresh["training_runs"]) == 1
+	assert [r["session"] for r in fresh["equity"]] == [f"2024-07-{d:02}" for d in (8,9,10,11,12)]
+	artifact = next((tmp_path / "saved").glob("simulation-models/*/pre-evaluation.sgmodel"))
+	# Training ends Friday July 5; omitting the start resumes Monday July 8.
+	assert cli.main(["--artifact", str(artifact), "--simulation-period", "5d", *common]) == 0
+	fixed = json.loads(capsys.readouterr().out)
+	assert not fixed["training_runs"]
+	assert fixed["equity"] == fresh["equity"]
+	assert all(sql.lstrip().split()[0] in {"SELECT", "START"} for sql,_ in db.statements)
+	# Missing future data cannot change the fitted model's output mapping.
+	db.sql("DELETE FROM raw_stock_data WHERE ticker_id=29 AND date_id=?", (sessions[-1].sequence,))
+	assert cli.main(["--artifact", str(artifact), "--simulation-start-date", "2024-07-08", "--simulation-period", "5d", *common]) == 1
+	assert "frozen model universe" in json.loads(capsys.readouterr().out)["message"]
+
+
+def test_independent_sweep_fits_every_date_range_and_architecture(prepared_store, tmp_path, monkeypatch):
+	import json
+	from pathlib import Path
+	from stockguidance.artifacts.loading import load_artifact
+	from stockguidance.database.table_names import load_table_names
+	from stockguidance.workflows import flexible_recommendation, flexible_simulation, simulation_runtime
+	from stockguidance.workflows.flexible_simulation import SimulationSetup
+	from stockguidance.workflows.simulation_sweep import SweepOptions, run_sweep
+	source, db, calendar, sessions, decisions, features = prepared_store
+	source.database_config.write_text(json.dumps({"host": "fixture", "database": "fixture", "user": "fixture", "password": ""}), encoding="utf-8")
+	for module in (flexible_recommendation, flexible_simulation, simulation_runtime):
+		monkeypatch.setattr(module, "source_from_database", lambda *args: (source, load_table_names()))
+		monkeypatch.setattr(module, "MySQLConnectionFactory", lambda: db)
+	config = tmp_path / "config.json"
+	config.write_text(json.dumps({"features": {"lookback_sessions": 1}, "retraining": {"training": {"epochs": 1, "device": "cpu"}, "model": {"hidden_widths": [64,64]}}}), encoding="utf-8")
+	plan = run_sweep(SweepOptions(tmp_path / "dates.json", ("3d", "4d"), hidden_layers=((2,), (3,2)),
+		simulation=SimulationSetup(config=config, simulation_period=2, top_k=1), date_start="2024-07-08", date_end="2024-07-09", trials=2,
+		output_directory=tmp_path / "sweep"))
+	assert plan["complete"] and plan["total_trials"] == 8
+	assert plan["counts"] == {"complete": 8, "failed": 0, "incomplete": 0}
+	paths = []
+	for trial in plan["trials"]:
+		report = json.loads(Path(trial["report"]).read_text())
+		assert len(report["training_runs"]) == 1 and len(report["equity"]) == 2
+		assert trial["initial_capital"] == "1000.00"
+		assert len(trial["artifacts"]) == 1
+		path = Path(trial["artifacts"][0]["path"])
+		paths.append(path)
+		assert list(load_artifact(path).metadata.model.hidden_widths) == trial["hidden_layers"]
+		assert report["start_session"] == ("2024-07-09" if trial["training_end"] == "2024-07-08" else "2024-07-10")
+	assert len(set(paths)) == 8
+	assert all(sql.lstrip().split()[0] in {"SELECT", "START"} for sql,_ in db.statements)
+
+
 def test_configured_training_uses_one_load_for_training_holdout_and_predictions(prepared_store,tmp_path):
 	from stockguidance.calendar.ranges import DatePlanSpec,ExplicitRange,AbsoluteDate,DependencySpec,SourceCoverageSnapshot
 	from stockguidance.features.specification import FeatureChannel

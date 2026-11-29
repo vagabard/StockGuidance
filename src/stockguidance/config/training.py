@@ -6,7 +6,7 @@ from stockguidance.market_data.identity import mapping
 from stockguidance.models.specification import ModelSpec
 from stockguidance.preprocessing import PreprocessingSpec
 from stockguidance.targets.specification import TargetKind, TargetSpec, TargetSpecV2
-from stockguidance.training.configuration import DeviceChoice, LossObjective, LossSpec, OptimizerChoice, Precision, TrainingConfig
+from stockguidance.training.configuration import BatchStorage, DeviceChoice, LossObjective, LossSpec, OptimizerChoice, Precision, TrainingConfig
 
 
 def number(value: object) -> float:
@@ -50,6 +50,8 @@ def decode_training_configuration(value: object, model: object) -> TrainingConfi
 		learning_rate=number(fields["learning_rate"]), learning_rate_gamma=number(fields["learning_rate_gamma"]),
 		optimizer=OptimizerChoice(str(fields["optimizer"])), device=DeviceChoice(str(fields["device"])), precision=Precision(str(fields["precision"])),
 		seed=integer(fields["seed"]), shuffle=boolean(fields["shuffle"]), num_workers=integer(fields["num_workers"]), pin_memory=boolean(fields["pin_memory"]),
+		batch_storage=BatchStorage(str(fields["batch_storage"])),
+		gpu_data_max_bytes=None if fields["gpu_data_max_bytes"] is None else integer(fields["gpu_data_max_bytes"]),
 	)
 
 

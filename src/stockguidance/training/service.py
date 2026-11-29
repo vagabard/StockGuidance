@@ -8,7 +8,7 @@ from stockguidance.datasets.training import TrainingDataset
 from stockguidance.datasets.prepared import ArrayTrainingDataset
 from stockguidance.models.factory import build_model
 from stockguidance.preprocessing import PreprocessingSpec, fit_training_preprocessing
-from stockguidance.training.batches import make_loader
+from stockguidance.training.resident import prepare_batch_sources
 from stockguidance.training.checkpoints import checkpoint_identity, resume_checkpoint, save_checkpoint
 from stockguidance.training.configuration import Precision, TrainingConfig
 from stockguidance.training.data import dataset_revision, validate_chronology
@@ -16,6 +16,7 @@ from stockguidance.training.diagnostics import training_phase
 from stockguidance.training.engine import evaluate_metrics, fit_epoch_metrics
 from stockguidance.training.resources import create_optimizer, resolve_resources
 from stockguidance.training.result import EpochMetrics, EvaluationKind, ExcludedSample, TrainingResult
+from stockguidance.training.timing import print_loop_timing
 from stockguidance.market_data.identity import content_id
 
 
@@ -76,24 +77,29 @@ def train_model(dataset: TrainingDataset | ArrayTrainingDataset, config: Trainin
 		start_epoch = resume_checkpoint(resume_from, identity, model, optimizer, scheduler, scaler, generator, schema=checkpoint_schema)
 	if start_epoch >= config.epochs:
 		raise ValueError("Resume requires a larger total epoch count than the checkpoint")
-	loader = make_loader(dataset, config, generator, shuffle=config.shuffle)
+	evaluation_dataset = None if evaluation is None else evaluation if dataset.preprocessing is None else evaluation.with_preprocessing(dataset.preprocessing)
+	with training_phase("batch data preparation"):
+		sources,batch_storage = prepare_batch_sources((dataset,) if evaluation_dataset is None else (dataset,evaluation_dataset),config,resources.device)
+	loader = sources[0].loader(generator,shuffle=config.shuffle)
 	metrics: list[EpochMetrics] = []
 	output_transform = None if dataset.preprocessing is None else dataset.preprocessing.output
 	print(f"Training started: {len(dataset.eligible)} samples, {len(semantics.features.ticker_ids)} tickers, {config.epochs} epochs, device={resources.device}", file=sys.stderr, flush=True)
 	for epoch in range(start_epoch + 1, config.epochs + 1):
 		epoch_result = fit_epoch_metrics(model, loader, optimizer, scaler, resources, config.loss, output_transform)
-		metrics.append(EpochMetrics(epoch, epoch_result.mae, float(optimizer.param_groups[0]["lr"]), epoch_result.objective_loss, epoch_result.rmse, epoch_result.pair_count, epoch_result.ordering_accuracy))
+		metrics.append(EpochMetrics(epoch, epoch_result.mae, float(optimizer.param_groups[0]["lr"]), epoch_result.objective_loss, epoch_result.rmse, epoch_result.pair_count, epoch_result.ordering_accuracy,epoch_result.timing))
 		scheduler.step()
+		print_loop_timing(f"epoch {epoch}/{config.epochs}",epoch_result.timing)
 		if epoch == start_epoch + 1 or epoch % 10 == 0 or epoch == config.epochs:
 			print(f"Training epoch {epoch}/{config.epochs}: MAE={epoch_result.mae:.8g}", file=sys.stderr, flush=True)
 	evaluation_generator = torch.Generator().manual_seed(config.seed)
 	with training_phase("final training evaluation"):
-		training_metrics = evaluate_metrics(model, make_loader(dataset, config, evaluation_generator, shuffle=False), resources, config.loss, output_transform)
+		training_metrics = evaluate_metrics(model, sources[0].loader(evaluation_generator,shuffle=False), resources, config.loss, output_transform)
+		print_loop_timing("final training evaluation",training_metrics.timing)
 	evaluation_metrics = None
 	if evaluation is not None:
 		with training_phase("held-out evaluation"):
-			evaluation_dataset = evaluation if dataset.preprocessing is None else evaluation.with_preprocessing(dataset.preprocessing)
-			evaluation_metrics = evaluate_metrics(model, make_loader(evaluation_dataset, config, evaluation_generator, shuffle=False), resources, config.loss, output_transform)
+			evaluation_metrics = evaluate_metrics(model, sources[1].loader(evaluation_generator,shuffle=False), resources, config.loss, output_transform)
+			print_loop_timing("held-out evaluation",evaluation_metrics.timing)
 	training_mae = training_metrics.mae
 	evaluation_mae = None if evaluation_metrics is None else evaluation_metrics.mae
 	with training_phase("artifact metadata"):
@@ -133,4 +139,7 @@ def train_model(dataset: TrainingDataset | ArrayTrainingDataset, config: Trainin
 		config.loss.version,
 		"fractional_return" if raw_return_metrics_available else "target_score",
 		"softplus_margin" if config.loss.objective.value == "pairwise_ranking" else "target_units",
+		final_training_timing=training_metrics.timing,
+		evaluation_timing=None if evaluation_metrics is None else evaluation_metrics.timing,
+		batch_storage=batch_storage,
 	)

@@ -110,6 +110,140 @@ remains unavailable as an expected end boundary.
 
 ## Commands and configuration
 
+The recommendation-style command trains once on a date window, automatically
+selects its covered tickers, and simulates the following exchange sessions:
+
+```powershell
+& .\.venv\Scripts\python.exe -m stockguidance.cli.simulate `
+  --start-date 2025-01-01 --end-date 2025-12-31 --simulation-period 10d `
+  > output/simulation-result.json
+```
+
+The two dates specify the training data window, inclusively. Closed dates within
+that window are ignored. Only mature next-session outcomes within the window
+are fitted. Evaluation starts on the next exchange session after the resolved
+data end. `--simulation-period 5d` means five exchange sessions; weekends and
+exchange holidays do not count. The default is ten sessions. An explicit
+`--simulation-start-date YYYY-MM-DD` can delay evaluation; a closed start date
+advances to the next exchange session. Evaluation must have finished already.
+Training start/end also accept the recommendation offsets such as `-1y`.
+
+To reuse an existing model without fitting again:
+
+```powershell
+& .\.venv\Scripts\python.exe -m stockguidance.cli.simulate `
+  --artifact output/pre-period.sgmodel `
+  --simulation-period 5d > output/simulation-result.json
+```
+
+The artifact supplies its validated identity, exact ordered tickers, features
+and target. An optional `--artifact-id` pins its identity. Omit the start date
+to start on the first exchange session after the last training exit; the model's
+information cutoff must still precede evaluation. An ensemble additionally
+requires `--artifact-kind ensemble`. Selection overrides are rejected for an
+existing model. Its universe is frozen and cannot silently shrink when later
+coverage is missing.
+
+Both commands read current prepared history from the configured database, as
+recommendation does. They do not fetch or repair missing data. Closed market
+dates are skipped; missing observations on an actual exchange session remain
+data preparation errors or reported unavailable decisions/fills. Sessions with
+no eligible orders record a skip and retain cash. Prices are never invented.
+Reports identify current revised history rather than original point-in-time
+replay. Universe selection for a new fit uses the training window and is frozen
+before evaluation history is inspected.
+
+Use optional `--config` for the same feature/model/training settings used by a
+flexible recommendation. `--dbinfo-file`, `--data-root`, `--runs-root`,
+`--tickers`, `--trim-dollar-volume-percent`, `--volume-sample-sessions` and
+`--minimum-transactions` have the recommendation meanings. Portfolio controls
+are `--capital` (default `1000.00`), `--top-k` (default 5), `--fee-per-fill`
+(default `0.00`) and `--allocation-policy`. New models are saved to a unique
+`runs/simulation-models/<id>/pre-evaluation.sgmodel`, or the selected
+`--artifacts-directory`. Every assembled run also saves its report under
+`runs/simulation-<id>/reports/simulation.json`. Open that report or the redirected
+`output/simulation-result.json` in the report viewer.
+
+The complete JSON interface below remains available for explicit fixed and
+chronological retraining policies.
+
+### Independent sweeps on saved random dates
+
+`simulate_sweep` selects distinct training end dates uniformly from exchange
+sessions in a requested window. It saves those dates before fitting anything,
+then runs every training range on every selected date. Each cell fits a fresh
+model, starts with its own initial capital, and simulates the following trading
+sessions. Models and portfolios are never carried from one cell to another.
+
+For five dates selected over the last three years, three training ranges and
+one network, this runs **15 independent train/simulation pairs**:
+
+```powershell
+& .\.venv\Scripts\python.exe -m stockguidance.cli.simulate_sweep `
+  --dates-file output/trial-dates.json `
+  --date-start -3y --trials 5 --seed 42 `
+  --training-ranges 183d 1y 2y `
+  --simulation-period 5d `
+  --hidden-layers 64,64
+```
+
+Use `--date-start -1y` for the last year, or explicit `--date-start YYYY-MM-DD`
+and `--date-end YYYY-MM-DD` bounds. Bounds are inclusive. `--date-end` defaults
+to today. The uniform pool excludes end dates without enough completed future
+exchange sessions for the simulation. Weekends and exchange holidays are not
+sampled. Training ranges are calendar lookbacks ending on each chosen date:
+`183d` subtracts 183 calendar days; `1y` subtracts one calendar year (February
+29 maps to February 28). Training uses exchange sessions within that range;
+`--simulation-period 5d` always means five trading sessions after its end.
+
+An existing `--dates-file` is reused exactly, without sampling again. Omit the
+date window and seed on later invocations to reuse it even after today changes.
+Changing the saved count, seed or resolved window is rejected; use a new dates
+file for a new random sample. The file includes the sampling window, seed,
+calendar version, eligible count and identity, and is copied into every sweep.
+Failures do not cause replacement dates to be drawn.
+
+To compare three architectures on those same five dates and three ranges,
+run **45 pairs**:
+
+```powershell
+& .\.venv\Scripts\python.exe -m stockguidance.cli.simulate_sweep `
+  --dates-file output/trial-dates.json `
+  --training-ranges 183d 1y 2y --simulation-period 5d `
+  --hidden-layers 64,64 128,128,64 128,256
+```
+
+Each space-separated architecture is one comma-separated list of hidden-layer
+widths, excluding the input and output layers. The sweep default is `64,64`.
+Other model and training settings (activation, epochs, device, batch size and
+training seed) come from optional `--config` using recommendation settings.
+`--hidden-layers` overrides its widths, including nested retraining model
+settings. Single simulations also accept `--hidden-layers 128,128,64` for a new
+fit. Existing artifacts retain their own architecture.
+
+Add `--plan-only` to save dates and the full matrix without accessing the
+database or training. Reuse the same dates file for the actual run. By default
+every invocation creates a new `output/simulation-sweeps/<id>` directory;
+`--output-directory` selects an explicit new or empty directory. Existing
+results are never overwritten. Each directory contains:
+
+- `dates.json` and `settings.json`: the frozen dates and shared settings.
+- `summary.json` and `summary.csv`: every combination, status, date range,
+  architecture, final equity, total return, artifact identities and report paths
+  (artifact identities are in JSON). Summaries are updated after each cell.
+- A directory per cell with its model, saved run and viewer-compatible
+  `simulation.json`, or a `failure.json` when setup fails.
+
+Trials run sequentially and failures are recorded while the remaining cells
+continue. An interrupted cell remains marked `running` in the saved summary;
+there is no automatic resume. Exit 0 means all cells completed, or a successful
+plan-only request; exit 1 means a failed/incomplete sweep; exit 2 means an
+invalid planning request. Uniform sampling uses the exchange calendar rather
+than database coverage: supply prepared history for the longest training range,
+feature warmup and following simulation sessions. Missing data is reported,
+without changing the saved dates. Automatic ticker selection runs separately
+for each training window, then freezes that model's universe for simulation.
+
 Use the configured interpreter after IDE environment discovery. All dates,
 publication delays and paths in this example are **fixture-only**, not live
 provider entitlement/history/publication evidence. Replace the source identity,

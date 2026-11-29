@@ -153,6 +153,12 @@ to obtain ranked suggestions without a cash-rest claim. Email is separate:
 
 ## Evaluate both allocation schedules
 
+For independent random-date trials across training windows and network sizes,
+use `python -m stockguidance.cli.simulate_sweep --dates-file output/trial-dates.json
+--date-start=-3y --trials 5 --training-ranges 183d 1y 2y --simulation-period 5d
+--hidden-layers 64,64 128,128,64 128,256`. This saves one date set and runs all
+45 combinations; see [sweep operation and saved outputs](simulation.md#independent-sweeps-on-saved-random-dates).
+
 In [simulation JSON](simulation.md), set `allocation.policy` to
 `alternate_sessions` or `staggered_halves`, with an explicit `anchor_date`.
 The latter splits capital once and retains independent A/B cash, positions,

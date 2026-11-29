@@ -18,6 +18,12 @@ class DeviceChoice(StrEnum):
 	CUDA = "cuda"
 
 
+class BatchStorage(StrEnum):
+	AUTO = "auto"
+	STREAMING = "streaming"
+	GPU = "gpu"
+
+
 class Precision(StrEnum):
 	AUTO = "auto"
 	FP32 = "fp32"
@@ -73,6 +79,8 @@ class TrainingConfig:
 	shuffle: bool = False
 	num_workers: int = 0
 	pin_memory: bool = False
+	batch_storage: BatchStorage = BatchStorage.AUTO
+	gpu_data_max_bytes: int | None = None
 
 	def __post_init__(self) -> None:
 		if not isinstance(self.model, ModelSpec):
@@ -91,3 +99,6 @@ class TrainingConfig:
 			raise ValueError("Seed and worker count must be nonnegative supported integers")
 		if type(self.shuffle) is not bool or type(self.pin_memory) is not bool:
 			raise ValueError("Shuffle and pin-memory settings must be boolean")
+		require_enum(self.batch_storage, BatchStorage, "batch storage")
+		if self.gpu_data_max_bytes is not None:
+			require_positive_int(self.gpu_data_max_bytes, "GPU data byte budget")

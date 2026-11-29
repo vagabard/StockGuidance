@@ -13,6 +13,7 @@ from math import isfinite, sqrt
 from typing import TYPE_CHECKING
 
 from stockguidance.training.configuration import LossObjective, LossSpec
+from stockguidance.training.timing import LoopTiming
 
 if TYPE_CHECKING:
 	from torch import Tensor
@@ -40,6 +41,7 @@ class LossMetrics:
 	pair_count: int
 	ordered_pair_count: int
 	value_count: int
+	timing: LoopTiming | None = None
 
 	@property
 	def ordering_accuracy(self) -> float | None:

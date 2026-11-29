@@ -1,0 +1,217 @@
+from dataclasses import replace
+from datetime import date,timedelta
+
+import numpy as np
+import pytest
+import torch
+
+from stockguidance.artifacts.loading import load_artifact
+from stockguidance.calendar.decisions import DecisionTiming
+from stockguidance.calendar.exchange import ExchangeCalendar
+from stockguidance.config.source import SourceIdentity,PriceAdjustment
+from stockguidance.config.training import decode_training_configuration
+from stockguidance.datasets.prepared import PreparedHistory,ArrayTrainingDataset
+from stockguidance.features.specification import FeatureSpecV2,SignalMode
+from stockguidance.preprocessing import PreprocessingSpec,fit_training_preprocessing
+from stockguidance.models.specification import ModelSpec
+from stockguidance.targets.specification import TargetSpecV2,TargetKind
+from stockguidance.training.batches import make_loader
+from stockguidance.training.checkpoints import checkpoint_identity
+from stockguidance.training.configuration import BatchStorage,DeviceChoice,TrainingConfig
+from stockguidance.training.resident import _plan,_estimate,_build_resident_sources,prepare_batch_sources
+from stockguidance.training.service import train_model
+
+
+@pytest.fixture
+def history():
+	calendar = ExchangeCalendar("XNYS",date(2024,1,1),date(2024,12,31))
+	sessions = calendar.sessions(date(2024,4,1),date(2024,6,30))[:50]
+	rng = np.random.default_rng(17)
+	closes = np.exp(np.cumsum(rng.normal(0,.01,(50,3)),axis=0))+10
+	features = FeatureSpecV2((17,3,29),4,("price_zscore_2","raw_volume","log_close"),adjustment=PriceAdjustment.UNADJUSTED)
+	return PreparedHistory(SourceIdentity("fixture","daily","us","all",PriceAdjustment.UNADJUSTED),calendar,sessions,features,
+		TargetSpecV2(kind=TargetKind.RETURN_ZSCORE_PER_TICKER,rolling_window_sessions=20),
+		{"close":closes,"price_zscore_2":rng.normal(size=(50,3)),"raw_volume":rng.uniform(100,200,(50,3)),"open":closes*.99},
+		np.zeros((50,3),dtype=np.uint16),{}, {})
+
+
+def cases(history,indices=range(26,32),cutoff=36):
+	s = history.sessions
+	decisions = tuple(DecisionTiming(s[i-1],s[i],s[i+1],s[i].closes_at-timedelta(minutes=30)) for i in indices)
+	return history.dataset(decisions,s[cutoff].closes_at)
+
+
+def resident(dataset,config=TrainingConfig(batch_size=2)):
+	return _build_resident_sources((_plan(dataset),),config,torch.device("cpu"))[0]
+
+
+@pytest.mark.parametrize("target",[TargetSpecV2(),TargetSpecV2(kind=TargetKind.RETURN_ZSCORE_PER_TICKER,rolling_window_sessions=20),TargetSpecV2(kind=TargetKind.RETURN_ZSCORE_CROSS_SECTIONAL)])
+@pytest.mark.parametrize("normalization",["none","standard","min_max"])
+def test_resident_inputs_and_labels_match_existing_float32_cases_exactly(history,target,normalization):
+	history = replace(history,target=target)
+	dataset = cases(history)
+	dataset = dataset.with_preprocessing(fit_training_preprocessing(dataset,PreprocessingSpec(normalization,normalization)))
+	source = resident(dataset)
+	assert source.mode == ("history_views" if normalization == "none" else "materialized_cases")
+	for i in range(len(dataset.eligible)):
+		x,y = dataset.case_arrays(i)
+		torch.testing.assert_close(source.inputs[i],torch.tensor(x,dtype=torch.float32),rtol=0,atol=0)
+		torch.testing.assert_close(source.targets[i],torch.tensor(y,dtype=torch.float32),rtol=0,atol=0)
+
+
+@pytest.mark.parametrize("channels,signal",[(('relative_close',),SignalMode.PREVIOUS_CLOSE),(('price_zscore_2','entry_open_return'),SignalMode.ENTRY_OPEN)])
+def test_derived_features_are_built_once_and_reused(history,channels,signal,monkeypatch):
+	history = replace(history,features=replace(history.features,channels=channels,signal_mode=signal))
+	dataset = cases(history)
+	source = resident(dataset)
+	assert source.mode == "materialized_cases"
+	assert history.timings["materialized_cases"] == len(dataset.eligible)
+	monkeypatch.setattr(ArrayTrainingDataset,"case_arrays",lambda *args:pytest.fail("Resident epochs rebuilt a case"))
+	monkeypatch.setattr(PreparedHistory,"target_arrays",lambda *args:pytest.fail("Resident epochs rebuilt targets"))
+	for _ in range(3):
+		assert sum(len(y) for _,y in source.loader(torch.Generator().manual_seed(0),shuffle=False)) == len(dataset.eligible)
+
+
+def test_shared_history_and_chronological_batches_use_same_storage_and_never_rebuild(history,monkeypatch):
+	training,evaluation = cases(history),cases(history,range(32,35))
+	config = TrainingConfig(batch_size=2)
+	plans = (_plan(training),_plan(evaluation))
+	first,second = _build_resident_sources(plans,config,torch.device("cpu"))
+	assert first.inputs.untyped_storage().data_ptr() == second.inputs.untyped_storage().data_ptr()
+	for x,y in first.loader(torch.Generator(),shuffle=False):
+		assert x.untyped_storage().data_ptr() == first.inputs.untyped_storage().data_ptr()
+		assert y.untyped_storage().data_ptr() == first.targets.untyped_storage().data_ptr()
+	base_bytes = len(history.sessions)*3*3*4
+	assert first.inputs.untyped_storage().nbytes() == base_bytes
+	assert _estimate(plans,config) == (base_bytes+9*3*4,0)
+	monkeypatch.setattr(PreparedHistory,"feature_array",lambda *args:pytest.fail("Resident epoch rebuilt inputs"))
+	monkeypatch.setattr(PreparedHistory,"target_arrays",lambda *args:pytest.fail("Resident epoch rebuilt targets"))
+	assert len(list(first.loader(torch.Generator(),shuffle=False))) == 3
+	assert len(list(second.loader(torch.Generator(),shuffle=False))) == 2
+
+
+@pytest.mark.parametrize("shuffle",[False,True])
+def test_resident_order_and_generator_state_match_streaming_across_epochs(history,shuffle):
+	dataset = cases(history)
+	config = TrainingConfig(batch_size=4,shuffle=shuffle)
+	source = resident(dataset,config)
+	left,right = torch.Generator().manual_seed(17),torch.Generator().manual_seed(17)
+	stream = make_loader(dataset,config,left,shuffle=shuffle)
+	loaded = source.loader(right,shuffle=shuffle)
+	for _ in range(3):
+		for a,b in zip(stream,loaded,strict=True):
+			assert all(torch.equal(x,y) for x,y in zip(a,b))
+		assert torch.equal(left.get_state(),right.get_state())
+
+
+def test_nonadjacent_decisions_and_immature_targets_preserve_selection(history):
+	dataset = cases(history,(26,28,31),cutoff=31)
+	source = resident(dataset)
+	assert source.mode == "materialized_cases"
+	assert len(source.targets) == 2
+	for i in range(2):
+		x,y = dataset.case_arrays(i)
+		assert torch.equal(source.inputs[i],torch.tensor(x,dtype=torch.float32))
+		assert torch.equal(source.targets[i],torch.tensor(y,dtype=torch.float32))
+
+
+@pytest.mark.parametrize("mode",[BatchStorage.AUTO,BatchStorage.GPU])
+def test_memory_budget_is_checked_before_resident_allocation(history,monkeypatch,mode):
+	from stockguidance.training import resident as module
+	monkeypatch.setattr(torch.cuda,"mem_get_info",lambda device:(4*1024**3,8*1024**3))
+	monkeypatch.setattr(module,"_build_resident_sources",lambda *args:pytest.fail("Budget failure allocated resident data"))
+	config = TrainingConfig(batch_storage=mode,gpu_data_max_bytes=1)
+	if mode is BatchStorage.GPU:
+		with pytest.raises(MemoryError,match="GPU data budget"):
+			prepare_batch_sources((cases(history),),config,torch.device("cuda"))
+	else:
+		sources,report = prepare_batch_sources((cases(history),),config,torch.device("cuda"))
+		assert sources[0].inputs is None and report["selected"] == "streaming"
+		assert report["budget_bytes"] == 1
+
+
+def test_auto_oom_falls_back_and_forced_gpu_fails(history,monkeypatch):
+	from stockguidance.training import resident as module
+	monkeypatch.setattr(torch.cuda,"mem_get_info",lambda device:(4*1024**3,8*1024**3))
+	cleared = []
+	monkeypatch.setattr(torch.cuda,"empty_cache",lambda:cleared.append(True))
+	def out_of_memory(*args):
+		raise torch.OutOfMemoryError("fixture resident allocation failed")
+	monkeypatch.setattr(module,"_build_resident_sources",out_of_memory)
+	_,report = prepare_batch_sources((cases(history),),TrainingConfig(),torch.device("cuda"))
+	assert cleared == [True] and report["selected"] == "streaming"
+	with pytest.raises(torch.OutOfMemoryError):
+		prepare_batch_sources((cases(history),),TrainingConfig(batch_storage=BatchStorage.GPU),torch.device("cuda"))
+
+
+def test_cpu_and_explicit_streaming_do_not_query_gpu_memory(history,monkeypatch):
+	monkeypatch.setattr(torch.cuda,"mem_get_info",lambda *args:pytest.fail("Streaming queried GPU memory"))
+	_,report = prepare_batch_sources((cases(history),),TrainingConfig(),torch.device("cpu"))
+	assert report["selected"] == "streaming"
+	_,report = prepare_batch_sources((cases(history),),TrainingConfig(batch_storage=BatchStorage.STREAMING),torch.device("cuda"))
+	assert report["selected"] == "streaming"
+	with pytest.raises(ValueError,match="requires CUDA"):
+		prepare_batch_sources((cases(history),),TrainingConfig(batch_storage=BatchStorage.GPU),torch.device("cpu"))
+
+
+def test_storage_settings_decode_and_do_not_change_checkpoint_identity():
+	default = TrainingConfig()
+	config = decode_training_configuration({"batch_storage":"gpu","gpu_data_max_bytes":1024},{})
+	assert config.batch_storage is BatchStorage.GPU and config.gpu_data_max_bytes == 1024
+	assert checkpoint_identity(default,"revision",device="cuda",precision="fp32",framework_version="fixture") == checkpoint_identity(config,"revision",device="cuda",precision="fp32",framework_version="fixture")
+	for budget in (0,-1,True):
+		with pytest.raises(ValueError):
+			replace(default,gpu_data_max_bytes=budget)
+
+
+@pytest.mark.parametrize("normalization",["none","standard"])
+def test_legacy_sample_datasets_cache_exact_existing_values(training,normalization):
+	from stockguidance.datasets.numpy_arrays import training_arrays
+	dataset,_,config = training
+	if normalization != "none":
+		dataset = dataset.with_preprocessing(fit_training_preprocessing(dataset,PreprocessingSpec(normalization,normalization)))
+	source = resident(dataset,config)
+	x,y = training_arrays(dataset)
+	assert source.mode == "materialized_cases"
+	assert torch.equal(source.inputs,torch.from_numpy(x).float())
+	assert torch.equal(source.targets,torch.from_numpy(y).float())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(),reason="CUDA required for resident training integration")
+def test_gpu_training_reuses_cache_for_epochs_and_final_evaluations(history,tmp_path,monkeypatch):
+	from stockguidance.training import resident as module
+	dataset,evaluation = cases(history,range(26,31),cutoff=31),cases(history,range(32,35))
+	config = TrainingConfig(model=ModelSpec(hidden_widths=(4,)),device=DeviceChoice.CUDA,batch_storage=BatchStorage.GPU,epochs=2,batch_size=2)
+	build = module._build_resident_sources
+	calls = []
+	def prepare(*args):
+		calls.append(True)
+		sources = build(*args)
+		monkeypatch.setattr(PreparedHistory,"target_arrays",lambda *args:pytest.fail("Training rebuilt resident targets"))
+		return sources
+	monkeypatch.setattr(module,"_build_resident_sources",prepare)
+	result = train_model(dataset,config,tmp_path/"model.sgmodel",evaluation=evaluation)
+	assert calls == [True]
+	assert result.batch_storage["selected"] == "gpu"
+	assert result.batch_storage["modes"] == ["history_views","history_views"]
+	assert result.final_training_timing.samples == len(dataset.eligible)
+	assert result.evaluation_timing.samples == len(evaluation.eligible)
+	assert load_artifact(result.artifact).metadata.semantics.features.ticker_ids == (17,3,29)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(),reason="CUDA required for storage parity and resume")
+def test_gpu_storage_preserves_training_results_and_checkpoint_resume(history,tmp_path):
+	dataset = cases(history)
+	config = TrainingConfig(model=ModelSpec(hidden_widths=(4,)),device=DeviceChoice.CUDA,batch_storage=BatchStorage.GPU,epochs=4,batch_size=2,shuffle=True,learning_rate=0.001)
+	full = train_model(dataset,config,tmp_path/"full.sgmodel")
+	streamed = train_model(dataset,replace(config,batch_storage=BatchStorage.STREAMING),tmp_path/"streamed.sgmodel")
+	train_model(dataset,replace(config,epochs=2),tmp_path/"first.sgmodel",checkpoint_path=tmp_path/"checkpoint.pt")
+	resumed = train_model(dataset,config,tmp_path/"resumed.sgmodel",resume_from=tmp_path/"checkpoint.pt")
+	full_state = load_artifact(full.artifact).model.state_dict()
+	stream_state = load_artifact(streamed.artifact).model.state_dict()
+	resume_state = load_artifact(resumed.artifact).model.state_dict()
+	for name,value in full_state.items():
+		torch.testing.assert_close(value,stream_state[name],rtol=1e-5,atol=1e-6)
+		assert torch.equal(value,resume_state[name])
+	assert full.training_mae == pytest.approx(streamed.training_mae,rel=1e-6)
+	assert full.artifact.artifact_id == resumed.artifact.artifact_id

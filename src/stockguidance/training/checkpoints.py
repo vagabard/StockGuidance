@@ -21,6 +21,9 @@ if TYPE_CHECKING:
 def checkpoint_identity(config: TrainingConfig, revision: str, *, device: str, precision: str, framework_version: str, preprocessing_identity: str | None = None, semantics_identity: str | None = None, universe_identity: str | None = None) -> str:
 	settings = asdict(config)
 	del settings["epochs"]
+	# Storage changes preserve sample order, numeric values, and RNG consumption.
+	# Keep existing checkpoint identities independent of the loading strategy.
+	del settings["batch_storage"], settings["gpu_data_max_bytes"]
 	settings["model"] = config.model.to_mapping()
 	if config.loss.objective is LossObjective.MAE and config.loss.version == "mae-v1":
 		del settings["loss"]
