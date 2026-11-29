@@ -322,8 +322,9 @@ def test_cli_failure_is_nonzero_and_machine_readable(capsys):
 @pytest.mark.skipif(os.environ.get("STOCKGUIDANCE_MYSQL_INTEGRATION") != "1", reason="Explicit local MySQL integration opt-in")
 def test_real_java_mysql_update_resume_correction_and_vectorized_validation(tmp_path, monkeypatch):
 	from pathlib import Path
-	base = load_database_configuration(Path("dbinfo.id"))
-	admin = MySQLConnectionFactory()(Path("dbinfo.id"))
+	base_path = Path(__file__).resolve().parents[2] / "dbinfo.id"
+	base = load_database_configuration(base_path)
+	admin = MySQLConnectionFactory()(base_path)
 	cursor = admin.cursor()
 	schema = "stockguidance_maintenance_test_" + uuid4().hex[:16]
 	assert re.fullmatch(r"stockguidance_maintenance_test_[0-9a-f]{16}", schema)

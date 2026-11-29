@@ -21,7 +21,7 @@ from stockguidance.workflows.update_market_data import update_market_data
 
 @pytest.mark.skipif(os.environ.get("STOCKGUIDANCE_MYSQL_INTEGRATION") != "1", reason="Explicit disposable MySQL integration opt-in")
 def test_canonical_mysql_import_reuse_and_partial_recovery(harness, calendar, tmp_path, monkeypatch):
-	base_path = Path("dbinfo.id")
+	base_path = Path(__file__).resolve().parents[2] / "dbinfo.id"
 	base = load_database_configuration(base_path)
 	connect = MySQLConnectionFactory()
 	admin = connect(base_path)

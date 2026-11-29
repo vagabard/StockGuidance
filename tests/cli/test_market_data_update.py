@@ -1,6 +1,8 @@
 import argparse
 import json
 
+import pytest
+
 from stockguidance.cli.update_market_data import main
 from stockguidance.workflows.failures import FailureCode, StageExecutionError, StageFailure, WorkflowStage
 
@@ -66,7 +68,14 @@ def test_default_policy_is_applied_before_running(harness):
 	assert seen["correction_evidence"] == "Default daily maintenance correction policy"
 
 
-def test_unknown_history_boundary_has_no_network_or_database_side_effects(tmp_path, capsys):
+def test_unknown_history_boundary_has_no_network_or_database_side_effects(tmp_path, capsys, monkeypatch):
+	from stockguidance.cli import update_setup
+	from stockguidance.database import simplified_runtime
+	from stockguidance.database.configuration import DatabaseConfiguration
+
+	monkeypatch.setattr(update_setup, "load_database_configuration", lambda _: DatabaseConfiguration("fixture", "fixture", "fixture", ""))
+	monkeypatch.setattr(simplified_runtime, "target_schema_state", lambda *args: "legacy")
+	monkeypatch.setattr(update_setup, "MySQLConnectionFactory", lambda: lambda *args: pytest.fail("Unexpected database connection"))
 	assert main([*POLICY_ARGS, "--data-root", str(tmp_path)]) == 1
 	assert list(tmp_path.iterdir()) == []
 	assert "supported-history" in capsys.readouterr().out

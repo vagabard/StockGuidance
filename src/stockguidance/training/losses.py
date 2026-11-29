@@ -137,8 +137,9 @@ def loss_batch(outputs: Tensor, targets: Tensor, specification: LossSpec) -> Bat
 	value_count = outputs.numel()
 	absolute_error = float(absolute.sum().detach())
 	squared_error = float(squared.sum().detach())
-	with torch.no_grad():
-		_, pair_count, ordered_pair_count = pairwise_components(outputs.detach(), targets.detach(), specification.pair_block_size or 128)
+	# Pairwise work is quadratic in the ticker count. Only the ranking
+	# objective needs it; reuse its counts for reporting in that branch.
+	pair_count = ordered_pair_count = 0
 	if specification.objective is LossObjective.MAE:
 		loss = torch.nn.functional.l1_loss(outputs, targets)
 		objective_numerator, objective_denominator = absolute.sum().item(), value_count

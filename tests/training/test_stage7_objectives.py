@@ -13,6 +13,7 @@ from stockguidance.training.engine import evaluate_metrics
 from stockguidance.training.losses import loss_batch, pairwise_components, pairwise_ranking_loss
 from stockguidance.training.resources import resolve_resources
 from stockguidance.training.service import train_model
+from stockguidance.training import losses
 
 
 def _dense_pairwise(outputs: torch.Tensor, targets: torch.Tensor) -> tuple[torch.Tensor, int, int]:
@@ -72,6 +73,35 @@ def test_rmse_zero_error_has_finite_zero_gradient() -> None:
 	assert torch.equal(values.grad, torch.zeros_like(values))
 
 
+@pytest.mark.parametrize("specification", [LossSpec(), LossSpec(LossObjective.MAE, "loss-v2", 2),
+	LossSpec(LossObjective.RMSE, "loss-v2", 2), LossSpec(LossObjective.PAIRWISE_RANKING, "loss-v2", 2)])
+def test_batch_only_computes_pairs_for_ranking(specification, monkeypatch) -> None:
+	outputs = torch.tensor([[3.0, 1.0, -1.0], [0.0, 5.0, 1.0]], requires_grad=True)
+	reference_outputs = outputs.detach().clone().requires_grad_()
+	targets = torch.tensor([[2.0, 1.0, 0.0], [1.0, 1.0, -1.0]])
+	calls = []
+	components = losses.pairwise_components
+	def recording_components(*args):
+		calls.append(args)
+		return components(*args)
+	monkeypatch.setattr(losses, "pairwise_components", recording_components)
+	batch = loss_batch(outputs, targets, specification)
+	if specification.objective is LossObjective.PAIRWISE_RANKING:
+		assert len(calls) == 1
+		total, count, ordered = _dense_pairwise(reference_outputs, targets)
+		expected = total / count
+		assert (batch.pair_count, batch.ordered_pair_count) == (count, ordered)
+	else:
+		assert not calls
+		assert (batch.pair_count, batch.ordered_pair_count) == (0, 0)
+		error = reference_outputs - targets
+		expected = error.abs().mean() if specification.objective is LossObjective.MAE else error.square().mean().sqrt()
+	assert torch.allclose(batch.loss, expected)
+	batch.loss.backward()
+	expected.backward()
+	assert torch.allclose(outputs.grad, reference_outputs.grad)
+
+
 def test_global_rmse_uses_total_squared_error_not_batch_average() -> None:
 	# Identity returns the input as the prediction.  The batches have different
 	# sizes, so averaging batch RMSEs would produce the wrong answer.
@@ -93,15 +123,26 @@ def test_normalized_outputs_are_measured_in_target_space() -> None:
 	assert metrics.mae == 0.0 and metrics.rmse == 0.0
 
 
-@pytest.mark.parametrize("objective", [LossObjective.RMSE, LossObjective.PAIRWISE_RANKING])
-def test_training_reports_v2_objective_and_target_metrics(training, tmp_path, objective: LossObjective) -> None:
-	dataset, _, config = training
+@pytest.mark.parametrize("objective", list(LossObjective))
+def test_training_reports_v2_objective_and_target_metrics(training, tmp_path, objective: LossObjective, monkeypatch) -> None:
+	dataset, evaluation, config = training
 	loss = LossSpec(objective, "loss-v2")
-	result = train_model(dataset, replace(config, loss=loss, epochs=1), tmp_path / objective.value)
+	if objective is not LossObjective.PAIRWISE_RANKING:
+		monkeypatch.setattr(losses, "pairwise_components", lambda *args: pytest.fail("Regression training/evaluation must skip pairwise work"))
+	result = train_model(dataset, replace(config, loss=loss, epochs=1), tmp_path / objective.value, evaluation=evaluation)
 	assert result.loss_objective == objective.value
 	assert result.training_objective_loss is not None and result.training_rmse is not None
-	assert result.training_non_tied_pair_count > 0
-	assert result.training_ordering_accuracy is not None
+	if objective is LossObjective.PAIRWISE_RANKING:
+		assert result.training_non_tied_pair_count > 0
+		assert result.training_ordering_accuracy is not None
+		assert result.evaluation_non_tied_pair_count > 0
+		assert result.evaluation_ordering_accuracy is not None
+	else:
+		assert result.training_non_tied_pair_count == 0
+		assert result.training_ordering_accuracy is None
+		assert result.evaluation_non_tied_pair_count == 0
+		assert result.evaluation_ordering_accuracy is None
+		assert all(epoch.non_tied_pair_count == 0 and epoch.ordering_accuracy is None for epoch in result.epochs)
 
 
 def test_job_decoder_exposes_explicit_loss_v2() -> None:

@@ -289,6 +289,14 @@ git diff --check
 git diff --cached --check
 ```
 
+Tests run in a temporary working directory, with default run storage redirected
+there as well. Generated models, reports, relative `output/` files, and run
+directories are removed after successful test teardown. A failure in setup,
+execution, or teardown retains that test's directory; pytest prints its path
+under `Retained test artifacts`. Expected errors asserted by a passing test do
+not retain files. Existing application `runs/` and `output/` directories are
+not cleaned by tests. Pytest's normal retention limit applies to failed sessions.
+
 Fixtures use fake providers, temporary SQLite/fake MySQL adapters and tiny CPU
 models. They do not mutate a live database, download production history, submit
 trades or send mail. Native MySQL/Polygon deployment, CUDA and production-scale

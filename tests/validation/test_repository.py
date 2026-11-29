@@ -191,6 +191,10 @@ def test_cli_exact_feature_validation_remains_read_only(chronological_storage, c
 @pytest.mark.parametrize("arguments", [["--ticker-ids", "1"], ["--lookback-sessions", "3"], ["--ticker-ids", "1,1", "--lookback-sessions", "3"], ["--ticker-ids", "1,abc", "--lookback-sessions", "3"], ["--ticker-ids", "1", "--lookback-sessions", "0"]])
 def test_cli_invalid_feature_specs_fail_before_database_work(tmp_path, monkeypatch, capsys, arguments):
 	from stockguidance.cli import validation_setup
+	from stockguidance.database.configuration import DatabaseConfiguration
+	monkeypatch.setattr(validation_setup, "load_database_configuration", lambda _: DatabaseConfiguration("fixture", "fixture", "fixture", ""))
+	monkeypatch.setattr(validation_setup, "target_schema_state", lambda *args: "legacy")
+	monkeypatch.setattr(validation_setup, "MySQLConnectionFactory", lambda: lambda *args: pytest.fail("Invalid specs reached a database connection"))
 	monkeypatch.setattr(validation_setup, "MySQLValidationRepository", lambda *args: pytest.fail("Invalid specs reached storage"))
 	assert main(["--data-root", str(tmp_path), "--format", "json", *arguments]) == 1
 	assert "Invalid validation configuration" in capsys.readouterr().out

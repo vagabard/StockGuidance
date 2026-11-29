@@ -51,8 +51,10 @@ evaluation have the same breakdown, saved under `final_training_timing` and
 `stage_seconds` measures host wall time: batch loading includes iterator startup,
 waiting for the next batch, case construction, and collation. With workers it
 measures the wait observed by the training process, not total worker CPU time.
-Forward time includes finite input/output checks; loss time includes ranking
-metrics even for MAE. Gradient checks include scaler unscaling and finite checks.
+Forward time includes finite input/output checks; loss time includes pairwise
+ranking work only when the loss objective is `pairwise_ranking`. MAE and RMSE
+skip pair comparisons during training and evaluation. Gradient checks include
+scaler unscaling and finite checks.
 `other_seconds` covers loop bookkeeping, timing overhead, and final completion
 waiting. `completion_wait_seconds` is part of `other_seconds`.
 
@@ -316,7 +318,11 @@ Ranking uses the mean softplus margin over non-tied ticker pairs within each
 decision session, evaluated in bounded ticker blocks; pairless sessions are
 skipped and an entirely pairless training set fails. Reports keep objective
 loss, target-space MAE/RMSE, non-tied pair counts, ordering accuracy, and units
-separate. Raw-return metrics are null for transformed target scores that cannot
+separate. Pair counts and ordering accuracy are calculated only for the
+`pairwise_ranking` objective, reusing its loss calculation. MAE and RMSE report
+pair counts of zero and null ordering accuracy because those metrics were not
+calculated. Recommendation score sorting remains independent of these metrics.
+Raw-return metrics are null for transformed target scores that cannot
 be inverted to returns. Adam/SGD,
 exponential learning-rate decay, CUDA fp16/bf16 autocast, worker count and
 pin-memory settings are explicit options. CPU requires fp32. No distributed

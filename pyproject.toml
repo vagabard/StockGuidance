@@ -52,6 +52,8 @@ stockguidance = ["py.typed", "database/table_names.json"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+# tests/conftest.py removes successful tests after teardown and keeps failures.
+tmp_path_retention_policy = "all"
 
 [tool.mypy]
 python_version = "3.13"

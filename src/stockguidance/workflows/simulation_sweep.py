@@ -95,7 +95,7 @@ def run_sweep(options: SweepOptions) -> dict[str, Any]:
 					for index, definition in enumerate(definitions, 1):
 						trial_handle = service.create(RunConfig(RunOperation.TRIAL, definition, child.run_id), run_id=f"trial{index}")
 						for checkpoint_index, epoch in enumerate(checkpoints, 1):
-							service.create(RunConfig(RunOperation.TRIAL, {"epochs": epoch, "checkpoint_index": checkpoint_index}, trial_handle.run_id), run_id=f"trial{checkpoint_index}")
+							service.create(RunConfig(RunOperation.TRIAL, {"epochs": epoch, "checkpoint_index": checkpoint_index}, trial_handle.run_id), run_id=f"epoch-{epoch}")
 						if checkpoints:
 							save_group(service, trial_handle)
 					save_group(service, child)

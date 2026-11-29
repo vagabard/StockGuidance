@@ -21,7 +21,8 @@ These options also work with `simulate_sweep`, date trials and seed trials.
 Each date/seed combination starts an independent network and continues only
 its own checkpoints. Intermediate simulations require `train_then_simulate`.
 
-Results live under `runs/<simulation>/trialN/trialM/`: each checkpoint saves
+Results live under `runs/<simulation>/trialN/epoch-<count>/` (for example,
+`epoch-50`, `epoch-100`, and `epoch-500`): each checkpoint saves
 its model, `artifacts/training.pt` resumable state, and
 `reports/simulation.json`. The enclosing date/seed trial's `reports/group.json`
 compares epochs and returns; the report viewer includes the epoch column.

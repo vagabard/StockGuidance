@@ -64,7 +64,14 @@ def test_incomplete_and_failed_exit_codes_and_sanitized_errors(validator, capsys
 	assert "fixture secret" not in capsys.readouterr().out
 
 
-def test_unknown_history_creates_no_files(tmp_path, capsys):
+def test_unknown_history_creates_no_files(tmp_path, capsys, monkeypatch):
+	from stockguidance.cli import validation_setup
+	from stockguidance.database.configuration import DatabaseConfiguration
+
+	monkeypatch.setattr(validation_setup, "load_database_configuration", lambda _: DatabaseConfiguration("fixture", "fixture", "fixture", ""))
+	monkeypatch.setattr(validation_setup, "target_schema_state", lambda *args: "legacy")
+	monkeypatch.setattr(validation_setup, "archive_store", lambda source, _: ManifestStore(source.data_root))
+	monkeypatch.setattr(validation_setup, "MySQLConnectionFactory", lambda: lambda *args: pytest.fail("Unexpected database connection"))
 	assert main(["--data-root", str(tmp_path), "--format", "json"]) == 1
 	assert "Supported history is unknown" in capsys.readouterr().out
 	assert list(tmp_path.iterdir()) == []

@@ -62,7 +62,8 @@ def execute_simulation_trials(
 	"""Create every trial before execution; persist failures and continue the matrix."""
 	from stockguidance.workflows.simulation_runtime import _assemble_and_simulate
 
-	handles = [service.create(RunConfig(RunOperation.TRIAL, definition, parent.run_id), run_id=f"trial{index}")
+	handles = [service.create(RunConfig(RunOperation.TRIAL, definition, parent.run_id),
+		run_id=f"epoch-{definition['epochs']}" if "checkpoint_index" in definition else f"trial{index}")
 		for index, definition in enumerate(definitions, 1)]
 	results: list[SimulationResult] = []
 	save_group(service, parent)
@@ -85,8 +86,8 @@ def execute_simulation_trials(
 				definitions_by_epoch: tuple[dict[str, object], ...] = tuple({"epochs": epoch, "checkpoint_index": index} for index, epoch in enumerate(checkpoints, 1))
 				def resolve_epoch(item: dict[str, object]) -> tuple[SimulationConfiguration, SimulationOptions]:
 					index = int(str(item["checkpoint_index"]))
-					path = handle.directory / f"trial{index}" / "artifacts" / "training.pt"
-					previous = None if index == 1 else handle.directory / f"trial{index-1}" / "artifacts" / "training.pt"
+					path = handle.directory / f"epoch-{item['epochs']}" / "artifacts" / "training.pt"
+					previous = None if index == 1 else handle.directory / f"epoch-{checkpoints[index-2]}" / "artifacts" / "training.pt"
 					return configuration, replace(options, epochs=int(str(item["epochs"])), simulate_every=None, checkpoint_path=path, resume_from=previous)
 				checkpoint_results = execute_simulation_trials(service, handle, definitions_by_epoch, resolve_epoch)
 				results.extend(checkpoint_results.results)

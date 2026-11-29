@@ -4,7 +4,7 @@ from decimal import Decimal
 from statistics import mean, median
 
 from stockguidance.market_data.atomic import atomic_write
-from stockguidance.market_data.identity import encode_json
+from stockguidance.market_data.identity import encode_json, mapping
 from stockguidance.runs.contracts import ReportState, RunStatus
 from stockguidance.runs.service import RunDirectoryService, RunHandle
 
@@ -31,6 +31,9 @@ def save_group(service: RunDirectoryService, handle: RunHandle, *, finalize: boo
 			returns.append(Decimal(str(metrics["total_return"])))
 			if metrics.get("spy_complete") is True and all(metrics.get(f"spy_{name}_excess_return") is not None for name in ("buy_and_hold", "same_schedule")):
 				paired.append(metrics)
+	checkpoint_group = bool(children) and all(child.manifest is not None and "checkpoint_index" in child.manifest.original_configuration for child in children)
+	if checkpoint_group:
+		rows.sort(key=lambda row: int(str(mapping(row["parameters"])["checkpoint_index"])))
 	counts = {status.value: sum(child.manifest is not None and child.manifest.status is status for child in children) for status in RunStatus}
 	counts["failed"] += sum(child.manifest is None for child in children)
 	complete = bool(children) and all(child.manifest is not None and child.manifest.status is RunStatus.COMPLETED and child.manifest.report_state is not ReportState.INCOMPLETE for child in children)
@@ -50,7 +53,7 @@ def save_group(service: RunDirectoryService, handle: RunHandle, *, finalize: boo
 	report: dict[str, object] = {"schema": "stockguidance-run-group-1", "run_id": handle.run_id,
 		"operation": service.read(handle.run_id).operation.value, **aggregate_metrics, "children": rows,
 		"aggregation": ("Checkpoints of one continuing training run, evaluated over the same simulation period; returns are not compounded."
-			if children and all(child.manifest is not None and "checkpoint_index" in child.manifest.original_configuration for child in children)
+			if checkpoint_group
 			else "Independent completed trials; returns are not compounded. Sweep children each summarize one parameter set.")}
 	atomic_write(handle.reports_directory / "group.json", encode_json(report))
 	service.update_sections(handle.run_id, sections={"results": {"metrics": aggregate_metrics, "reports": {"path": "reports/group.json", "schema": report["schema"]}}})

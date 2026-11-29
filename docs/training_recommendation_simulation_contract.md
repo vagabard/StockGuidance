@@ -221,6 +221,9 @@ date, after output-scale inversion. Pairless dates are skipped; an entirely
 pairless training set fails. Pair evaluation is block-bounded and keeps dense
 reference weighting. Objective loss is reported separately from MAE, RMSE, pair
 count, and ordering accuracy.
+Pairwise work runs only for the `pairwise_ranking` objective. MAE and RMSE skip
+it during training and evaluation, reporting zero pair counts and null ordering
+accuracy to indicate that ordering was not measured.
 
 ## 4. Recommendations, simulation, and saved operations
 
