@@ -6,7 +6,7 @@ reserved sections without changing the run-directory protocol.
 """
 
 from dataclasses import dataclass, fields, is_dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum, StrEnum
 import math
@@ -18,7 +18,7 @@ from typing import Mapping, Sequence
 from stockguidance.config.validation import require_aware_datetime, require_text
 
 
-MANIFEST_SCHEMA = "stockguidance-run-1"
+MANIFEST_SCHEMA = "stockguidance-run-2"
 ARTIFACT_SHA256_LENGTH = 64
 REDACTED_VALUE = "[REDACTED]"
 _RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -44,6 +44,8 @@ _RESERVED_RESULT_KEYS = (
 
 
 class RunOperation(StrEnum):
+	SWEEP = "sweep"
+	TRIAL = "trial"
 	TRAINING = "training"
 	RECOMMENDATION = "recommendation"
 	SIMULATION = "simulation"
@@ -91,6 +93,8 @@ def _sanitize(value: object, *, key: str | None = None) -> object:
 		return {"__type__": "datetime", "value": value.isoformat()}
 	if isinstance(value, date):
 		return {"__type__": "date", "value": value.isoformat()}
+	if isinstance(value, timedelta):
+		return {"__type__": "timedelta", "seconds": value.total_seconds()}
 	if isinstance(value, Decimal):
 		return {"__type__": "decimal", "value": str(value)}
 	if isinstance(value, Path):
@@ -138,7 +142,7 @@ def _optional_mapping(value: object, name: str) -> dict[str, object] | None:
 
 
 def _validate_run_id(value: str, name: str = "run ID") -> str:
-	if not isinstance(value, str) or not _RUN_ID_PATTERN.fullmatch(value):
+	if not isinstance(value, str) or any(not _RUN_ID_PATTERN.fullmatch(part) or part in (".", "..") for part in value.split("/")):
 		raise ValueError(f"{name} must be a simple path-safe identifier")
 	return value
 
@@ -322,7 +326,7 @@ class RunManifest:
 		if self.status is not RunStatus.FAILED and self.failure is not None:
 			raise ValueError("Only failed manifests may contain failure details")
 		if self.report_state is ReportState.INCOMPLETE:
-			if self.operation is not RunOperation.SIMULATION or self.status is not RunStatus.COMPLETED or self.incomplete_report is None:
+			if self.operation not in (RunOperation.SIMULATION, RunOperation.TRIAL, RunOperation.SWEEP, RunOperation.REPLAY, RunOperation.RERUN) or self.status is not RunStatus.COMPLETED or self.incomplete_report is None:
 				raise ValueError("Only simulations may have incomplete reports")
 		elif self.incomplete_report is not None:
 			raise ValueError("Incomplete report details require incomplete report state")

@@ -22,7 +22,7 @@ def test_fixed_cli_reads_model_identity_and_preserves_ticker_order(simulation, s
 	assert not report["training_runs"]
 	assert [row["session"] for row in report["equity"]] == [f"2024-07-{day:02}" for day in (5, 8, 9, 10, 11)]
 	assert report["features"]["ticker_ids"] == [17, 3]
-	assert list((tmp_path / "saved").glob("simulation-*/reports/simulation.json"))
+	assert list((tmp_path / "saved").glob("simulation-*/trial1/reports/simulation.json"))
 
 
 def test_train_once_cli_reuses_recommendation_selection_and_fits_once(simulation, simulation_json, tmp_path, monkeypatch, capsys):
@@ -44,7 +44,7 @@ def test_train_once_cli_reuses_recommendation_selection_and_fits_once(simulation
 	assert report["model_policy"] == "train_then_simulate"
 	assert len(report["training_runs"]) == 1
 	assert len(report["equity"]) == 5
-	assert len(list((tmp_path / "saved").glob("simulation-models/*/pre-evaluation.sgmodel"))) == 1
+	assert len(list((tmp_path / "saved").glob("simulation-*/trial1/artifacts/pre-evaluation.sgmodel"))) == 1
 
 
 @pytest.mark.parametrize("period", ["0d", "-5d", "1w", "2.5d", "five", "0"])

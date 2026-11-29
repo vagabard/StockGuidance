@@ -65,7 +65,7 @@ def test_invalid_simulation_configuration_fails_before_setup(simulation, simulat
 		simulation_json["execution_audit_cutoff"] = "2100-01-01T00:00:00+00:00"
 	path = tmp_path / "invalid.json"
 	path.write_text(json.dumps(simulation_json), encoding="utf-8")
-	monkeypatch.setattr(cli, "assemble_and_simulate", lambda *values: pytest.fail("Invalid config reached setup"))
+	monkeypatch.setattr(setup, "_assemble_and_simulate", lambda *values: pytest.fail("Invalid config reached setup"))
 	assert cli.main(arguments(simulation, path)) == 2
 	output = capsys.readouterr().out
 	assert not json.loads(output)["successful"] and "secret" not in output

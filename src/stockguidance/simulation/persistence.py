@@ -13,6 +13,7 @@ from stockguidance.portfolio.policy import AllocationPolicy
 from stockguidance.reporting.simulation import simulation_payload
 from stockguidance.runs.contracts import ReportState, RunConfig, RunOperation
 from stockguidance.runs.service import RunDirectoryService, RunHandle
+from stockguidance.runs.groups import save_group
 from stockguidance.simulation.configuration import SimulationRequest
 from stockguidance.simulation.engine import simulate
 from stockguidance.simulation.orchestration import PairedSimulation, simulate_paired
@@ -67,25 +68,40 @@ def _sections(result: SimulationResult, report: Mapping[str, object]) -> dict[st
 			"predictions": {"schema": "simulation-decision-scores-1", "rows": decisions, "scope": "ordered_model_universe_before_top_k"},
 			"eligibility": tuple(eligibility),
 			"exclusions": [item for item in eligibility if item.get("state") != "eligible"],
-			"metrics": {"successful": result.successful, "complete": result.complete, "final_equity": None if not result.valuations else str(result.valuations[-1].total_equity), "training_runs": len(result.training_runs)},
+			"metrics": {"successful": result.successful, "complete": result.complete,
+				"initial_capital": str(result.request.initial_capital),
+				"total_return": None if not result.valuations else str(result.valuations[-1].total_equity / result.request.initial_capital - 1),
+				"final_equity": None if not result.valuations else str(result.valuations[-1].total_equity), "training_runs": len(result.training_runs)},
 			"reports": {"path": "reports/simulation.json", "schema": report["schema"]},
 			"trades": report["realized_trades"], "equity": report["equity"], "benchmarks": report["benchmarks"],
 		},
 	}
 
 
-def persist_simulation_result(service: RunDirectoryService, handle: RunHandle, result: SimulationResult, *, operation: RunOperation = RunOperation.SIMULATION, artifact_ids: tuple[str, ...] = ()) -> dict[str, object]:
-	"""Write the complete report and manifest sections before finalizing a run."""
+def persist_simulation_result(service: RunDirectoryService, handle: RunHandle, result: SimulationResult, *, artifact_ids: tuple[str, ...] = ()) -> dict[str, object]:
+	"""Write a trial report and manifest sections before finalizing the trial."""
+	if service.read(handle.run_id).operation is not RunOperation.TRIAL:
+		raise ValueError("Simulation results must be saved in a trial run")
 	report = simulation_payload(result, schema="stockguidance-simulation-2")
 	atomic_write(handle.reports_directory / "simulation.json", encode_json(report))
+	local_ids = set()
+	for index, (_, training) in enumerate(result.training_runs):
+		try:
+			relative = training.artifact.path.resolve().relative_to(handle.directory.resolve()).as_posix()
+		except ValueError:
+			continue
+		service.register_file(handle.run_id, name=f"trained-model-{index}", relative_path=relative)
+		local_ids.add(training.artifact.artifact_id)
 	for index, artifact_id in enumerate(dict.fromkeys((*artifact_ids, *(training.artifact.artifact_id for _, training in result.training_runs)))):
-		service.register_external(handle.run_id, name=f"model-{index}", kind="artifact", sha256=artifact_id, external_reference="saved-or-run-model")
-	service.update_sections(handle.run_id, resolved_configuration=simulation_settings(result.request, result.score_policy.policy.value), sections=_sections(result, report))
+		if artifact_id not in local_ids:
+			service.register_external(handle.run_id, name=f"model-{index}", kind="artifact", sha256=artifact_id, external_reference="saved-or-run-model")
+	resolved = dict(service.read(handle.run_id).resolved_configuration or {}) | simulation_settings(result.request, result.score_policy.policy.value)
+	service.update_sections(handle.run_id, resolved_configuration=resolved, sections=_sections(result, report))
 	if result.successful:
-		if operation is RunOperation.SIMULATION and not result.complete:
+		if not result.complete:
 			service.complete(handle.run_id, report_state=ReportState.INCOMPLETE, incomplete_report={"reason": "simulation contains skipped orders, missing fills or stale marks", "complete": False})
 		else:
-			service.complete(handle.run_id)
+			service.complete(handle.run_id, report_state=ReportState.COMPLETE)
 	else:
 		service.fail(handle.run_id, stage="simulation", code="required_stage_failure", message="Historical simulation produced a required-stage failure")
 	return report
@@ -109,24 +125,28 @@ def replay_saved_simulation(
 ) -> SimulationResult:
 	"""Replay saved scores and quotes without a model, database, or provider."""
 	parent = service.validate(parent_run_id)
-	if parent.operation is not RunOperation.SIMULATION:
-		raise ValueError("Saved-score replay requires a simulation parent run")
+	if parent.operation is not RunOperation.TRIAL:
+		raise ValueError("Saved-score replay requires a simulation trial run")
 	report_path = service.handle(parent_run_id).reports_directory / "simulation.json"
 	report = mapping(json.loads(report_path.read_text(encoding="utf-8")))
 	updated = request
 	if top_k is not None or allocation_policy is not None:
 		updated = replace(updated, top_k=updated.top_k if top_k is None else top_k, allocation=replace(updated.allocation, policy=updated.allocation.policy if allocation_policy is None else allocation_policy))
 	settings = simulation_settings(updated, "saved_score_replay") | {"parent_run_id": parent_run_id, "changed_top_k": top_k, "changed_allocation": None if allocation_policy is None else allocation_policy.value}
-	handle = _start_child(service, RunOperation.REPLAY, settings, parent_run_id)
+	group = _start_child(service, RunOperation.REPLAY, settings, parent_run_id)
+	handle = service.create(RunConfig(RunOperation.TRIAL, settings, group.run_id), run_id="trial1")
+	service.start(handle.run_id)
 	try:
 		scores = SavedScoreSource(report, updated, calendar)
 		prices = SavedExecutionPrices.from_report(report, updated.source, calendar, updated.features.ticker_ids)
 		result = simulate(updated, boundary, calendar, scores, prices)
-		persist_simulation_result(service, handle, result, operation=RunOperation.REPLAY)
+		persist_simulation_result(service, handle, result)
+		save_group(service, group, finalize=True)
 		return result
 	except Exception as error:
 		try:
 			service.fail(handle.run_id, stage="replay", code=type(error).__name__, message=str(error))
+			save_group(service, group, finalize=True)
 		except Exception:
 			pass
 		raise
@@ -146,17 +166,21 @@ def rerun_pinned_simulation(
 ) -> SimulationResult:
 	"""Run a new child with the parent's resolved dates and explicit data choice."""
 	parent = service.validate(parent_run_id)
-	if parent.operation is not RunOperation.SIMULATION:
-		raise ValueError("Pinned simulation rerun requires a simulation parent run")
+	if parent.operation is not RunOperation.TRIAL:
+		raise ValueError("Pinned simulation rerun requires a simulation trial run")
 	settings = simulation_settings(request, "pinned_rerun") | {"parent_run_id": parent_run_id, "re_resolved": re_resolved, "data_revision": data_revision}
-	handle = _start_child(service, RunOperation.RERUN, settings, parent_run_id)
+	group = _start_child(service, RunOperation.RERUN, settings, parent_run_id)
+	handle = service.create(RunConfig(RunOperation.TRIAL, settings, group.run_id), run_id="trial1")
+	service.start(handle.run_id)
 	try:
 		result = simulate(request, boundary, calendar, scores, prices)
-		persist_simulation_result(service, handle, result, operation=RunOperation.RERUN)
+		persist_simulation_result(service, handle, result)
+		save_group(service, group, finalize=True)
 		return result
 	except Exception as error:
 		try:
 			service.fail(handle.run_id, stage="rerun", code=type(error).__name__, message=str(error))
+			save_group(service, group, finalize=True)
 		except Exception:
 			pass
 		raise
@@ -171,17 +195,20 @@ def persist_paired_simulation(
 	prices: ExecutionPriceSource,
 ) -> PairedSimulation:
 	"""Persist one immutable comparison parent and two independent children."""
-	parent = service.create(RunConfig(RunOperation.SIMULATION, simulation_settings(request, "paired_schedules")))
+	parent = service.create(RunConfig(RunOperation.SWEEP, simulation_settings(request, "paired_schedules")))
 	service.start(parent.run_id)
 	try:
 		paired = simulate_paired(request, boundary, calendar, scores, prices)
 		child_ids: list[str] = []
 		for name, result in (("alternate_sessions", paired.alternate_sessions), ("staggered_halves", paired.staggered_halves)):
 			child = _start_child(service, RunOperation.SIMULATION, simulation_settings(result.request, "paired_schedule") | {"paired_parent": parent.run_id, "schedule": name}, parent.run_id)
-			persist_simulation_result(service, child, result)
+			trial = service.create(RunConfig(RunOperation.TRIAL, {"date_trial": 1, "seed_trial": 1}, child.run_id), run_id="trial1")
+			service.start(trial.run_id)
+			persist_simulation_result(service, trial, result)
+			save_group(service, child, finalize=True)
 			child_ids.append(child.run_id)
 		service.update_sections(parent.run_id, sections={"results": {"paired_children": child_ids, "schedules": ["alternate_sessions", "staggered_halves"]}})
-		service.complete(parent.run_id)
+		save_group(service, parent, finalize=True)
 		return paired
 	except Exception as error:
 		try:

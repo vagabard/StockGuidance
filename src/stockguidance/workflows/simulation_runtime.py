@@ -30,7 +30,6 @@ from stockguidance.simulation.result import SimulationResult
 from stockguidance.simulation.score_source import ChronologicalModelScores, FixedModelScores, HistoricalSignals, PreEvaluationTraining, ScoreSource, TrainThenSimulateScores, WalkForwardTraining
 from stockguidance.runs.contracts import RunConfig, RunOperation
 from stockguidance.runs.service import RunDirectoryService
-from stockguidance.simulation.persistence import persist_simulation_result
 from stockguidance.targets.specification import TargetSpec
 from stockguidance.database.prepared_history import load_prepared_history
 from stockguidance.datasets.prepared import PreparedLiquidity
@@ -154,22 +153,20 @@ def _assemble_and_simulate(configuration: SimulationConfiguration, arguments: Si
 
 
 def _run_settings(configuration: SimulationConfiguration, arguments: SimulationOptions) -> dict[str, object]:
-	return {"model_policy": arguments.model_policy.value, "source": asdict(configuration.source.identity), "data_root": configuration.source.data_root, "database_config": configuration.source.database_config, "start_date": configuration.start, "end_date": configuration.end, "horizon_sessions": configuration.horizon_sessions, "allocation": configuration.allocation_policy.value, "initial_capital": configuration.initial_capital, "simulation_top_k": configuration.top_k, "runs_root": configuration.runs_root}
+	return {"model_policy": arguments.model_policy.value, "source": asdict(configuration.source.identity), "data_root": configuration.source.data_root, "database_config": configuration.source.database_config, "start_date": configuration.start, "end_date": configuration.end, "horizon_sessions": configuration.horizon_sessions, "allocation": configuration.allocation_policy.value, "initial_capital": configuration.initial_capital, "simulation_top_k": configuration.top_k, "runs_root": configuration.runs_root,
+		"features": asdict(configuration.features), "target": asdict(configuration.target),
+		"retraining": None if configuration.retraining is None else asdict(configuration.retraining),
+		"model_options": asdict(arguments), "recommendation": configuration.recommendation_setup}
 
 
 def assemble_and_simulate(configuration: SimulationConfiguration, arguments: SimulationOptions) -> SimulationResult:
-	"""Assemble one historical simulation and persist every attempt."""
+	"""Execute the default single trial beneath a simulation parameter-set run."""
+	from stockguidance.workflows.simulation_trials import execute_simulation_trials
+
 	service = RunDirectoryService(configuration.runs_root)
 	handle = service.create(RunConfig(RunOperation.SIMULATION, _run_settings(configuration, arguments)))
 	service.start(handle.run_id)
-	try:
-		result = _assemble_and_simulate(configuration, arguments)
-		artifact_ids = () if arguments.artifact_id is None else (arguments.artifact_id,)
-		persist_simulation_result(service, handle, result, artifact_ids=artifact_ids)
-		return result
-	except Exception as error:
-		try:
-			service.fail(handle.run_id, stage="assembly", code=type(error).__name__, message=str(error))
-		except Exception:
-			pass
-		raise
+	result = execute_simulation_trials(service, handle, ({"date_trial": 1, "seed_trial": 1, "seed_offset": 0},), lambda definition: (configuration, arguments))
+	if not result.results:
+		raise ValueError("Simulation trial failed; inspect its saved manifest")
+	return result.results[0]

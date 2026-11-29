@@ -155,7 +155,7 @@ to obtain ranked suggestions without a cash-rest claim. Email is separate:
 
 For independent random-date trials across training windows and network sizes,
 use `python -m stockguidance.cli.simulate_sweep --dates-file output/trial-dates.json
---date-start=-3y --trials 5 --training-ranges 183d 1y 2y --simulation-period 5d
+--date-start=-3y --datetrials 5 --training-ranges 183d 1y 2y --simulation-period 5d
 --hidden-layers 64,64 128,128,64 128,256`. This saves one date set and runs all
 45 combinations; see [sweep operation and saved outputs](simulation.md#independent-sweeps-on-saved-random-dates).
 

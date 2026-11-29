@@ -19,7 +19,8 @@ from stockguidance.workflows.recommend import recommend
 
 def _save_simulation(simulation, root: Path, result=None):
 	service = RunDirectoryService(root / "runs", project=root)
-	handle = service.create(RunConfig(RunOperation.SIMULATION, {"fixture": True}))
+	parent = service.create(RunConfig(RunOperation.SIMULATION, {"fixture": True}))
+	handle = service.create(RunConfig(RunOperation.TRIAL, {"fixture": True}, parent.run_id), run_id="trial1")
 	service.start(handle.run_id)
 	persist_simulation_result(service, handle, simulation.run() if result is None else result, artifact_ids=(simulation.reference.artifact_id,))
 	return service, handle
@@ -47,7 +48,8 @@ def test_paired_schedule_comparison_keeps_separate_chart_series_and_labels_confi
 	service = RunDirectoryService(tmp_path / "runs", project=tmp_path)
 	handles = []
 	for result in (first, second):
-		handle = service.create(RunConfig(RunOperation.SIMULATION, {"allocation": result.request.allocation.policy.value}))
+		parent = service.create(RunConfig(RunOperation.SIMULATION, {"allocation": result.request.allocation.policy.value}))
+		handle = service.create(RunConfig(RunOperation.TRIAL, {}, parent.run_id), run_id="trial1")
 		service.start(handle.run_id)
 		persist_simulation_result(service, handle, result, artifact_ids=(simulation.reference.artifact_id,))
 		handles.append(handle)

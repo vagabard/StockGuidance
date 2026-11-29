@@ -1,6 +1,6 @@
 # Saved-run foundation
 
-Stage 1 adds the versioned `stockguidance-run-1` saved-run contract. It is a
+Saved runs use the versioned `stockguidance-run-2` contract. It is a
 filesystem-only service: reading, listing, validating, and inspecting a run do
 not open a database, contact a provider, import Torch, or execute a model.
 
@@ -19,6 +19,26 @@ Each run has a collision-free directory containing:
   checkpoints/
   reports/
 ```
+
+Simulation runs are containers for trials. A standalone simulation saves results
+under `<simulation-id>/trial1/`; sweeps contain one simulation child per parameter
+set, each containing `trial1/`, `trial2/`, etc. Operations include `sweep`,
+`simulation`, and `trial`. Replay/rerun containers also place results in `trial1`.
+
+Run IDs are safe paths relative to the collection root, for example
+`sweep-<id>/simulation-range-1y-layers-64-64/trial1`. `parent_run_id` must match
+the containing run directory. The common service discovers nested manifests,
+so listing, inspection, child filtering and the GUI use the same root for every
+operation. `create(..., run_id="trial1")` names one directory within its parent;
+returned handles contain the full relative run ID.
+
+Container reports use `stockguidance-run-group-1` at `reports/group.json`.
+They list child status, parameters, actual resolved seeds/dates, and metrics.
+Simulation aggregates include only completed, complete trials; failures and
+incomplete/unfinished trials remain visible. A failed child makes its container
+fail; incomplete children give the container an incomplete report. Sweep reports
+list simulation parameter-set summaries. There is no aggregation that treats
+returns from different parameter sets as a single trading strategy.
 
 `manifest.json` is written and replaced atomically. Its original settings are
 sanitized at creation; credential-shaped fields are replaced with
@@ -89,8 +109,8 @@ manifest = service.validate(handle.run_id)
 summaries = service.list_runs()
 ```
 
-`RunOperation` currently names `training`, `recommendation`, `simulation`,
-`replay`, `rerun`, and `rescore`. Later workflows are responsible for filling
+`RunOperation` names `sweep`, `simulation`, `trial`, `training`,
+`recommendation`, `replay`, `rerun`, and `rescore`. Later workflows are responsible for filling
 their typed sections and saving their reports, predictions, or execution
 evidence through this foundation.
 

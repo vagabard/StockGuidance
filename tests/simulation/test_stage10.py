@@ -12,7 +12,8 @@ from stockguidance.simulation.engine import simulate
 
 def _saved_simulation(simulation, tmp_path):
     service = RunDirectoryService(tmp_path / "runs")
-    handle = service.create(RunConfig(RunOperation.SIMULATION, {"fixture": True}))
+    parent = service.create(RunConfig(RunOperation.SIMULATION, {"fixture": True}))
+    handle = service.create(RunConfig(RunOperation.TRIAL, {"fixture": True}, parent.run_id), run_id="trial1")
     service.start(handle.run_id)
     result = simulation.run()
     persist_simulation_result(service, handle, result, artifact_ids=(simulation.reference.artifact_id,))

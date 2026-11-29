@@ -132,7 +132,7 @@ def test_runs_cli_lists_reads_and_validates_without_extra_work(tmp_path: Path, c
 	assert runs_cli.main(["--runs-root", str(tmp_path / "runs"), "list"]) == 0
 	assert json.loads(capsys.readouterr().out)["results"][0]["run_id"] == handle.run_id
 	assert runs_cli.main(["--runs-root", str(tmp_path / "runs"), "read", handle.run_id]) == 0
-	assert json.loads(capsys.readouterr().out)["manifest"]["schema"] == "stockguidance-run-1"
+	assert json.loads(capsys.readouterr().out)["manifest"]["schema"] == "stockguidance-run-2"
 	assert runs_cli.main(["--runs-root", str(tmp_path / "runs"), "validate", handle.run_id]) == 0
 	assert json.loads(capsys.readouterr().out)["successful"] is True
 
@@ -143,3 +143,19 @@ def test_runs_cli_help_has_no_filesystem_side_effects(tmp_path: Path, monkeypatc
 		runs_cli.main(["--help"])
 	assert error.value.code == 0
 	assert capsys.readouterr().out and not tuple(tmp_path.iterdir())
+
+
+def test_nested_run_ids_discovery_and_repeated_trial_names(tmp_path):
+	service = RunDirectoryService(tmp_path / "runs")
+	sweep = service.create(RunConfig(RunOperation.SWEEP, {}), run_id="sweep")
+	for name in ("simulation1", "simulation2"):
+		child = service.create(RunConfig(RunOperation.SIMULATION, {}, sweep.run_id), run_id=name)
+		trial = service.create(RunConfig(RunOperation.TRIAL, {}, child.run_id), run_id="trial1")
+		assert trial.directory == sweep.directory / name / "trial1"
+		assert service.read(trial.run_id).parent_run_id == child.run_id
+		assert service.children(child.run_id)[0].run_id == f"sweep/{name}/trial1"
+	assert len(service.list_runs(include_invalid=False)) == 5
+	assert len(service.children(sweep.run_id)) == 2
+	for unsafe in ("sweep/../outside", "/sweep", "sweep//trial1", "sweep\\trial1", "C:/outside"):
+		with pytest.raises(ValueError):
+			service.handle(unsafe)

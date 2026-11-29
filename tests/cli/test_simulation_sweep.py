@@ -10,6 +10,13 @@ from stockguidance.calendar.exchange import ExchangeCalendar
 from stockguidance.cli import simulate_sweep as cli
 from stockguidance.workflows import simulation_sweep as sweep
 from stockguidance.workflows.flexible_simulation import SimulationSetup
+from stockguidance.runs import RunDirectoryService, RunOperation, RunStatus
+from stockguidance.simulation import trial_dates as date_samples
+from stockguidance.simulation.jobs import SimulationConfiguration, WalkForwardConfiguration
+from stockguidance.simulation.options import SimulationOptions
+from stockguidance.simulation.configuration import EvaluationPolicy
+from stockguidance.config.source import SourceConfig
+from stockguidance.workflows import simulation_runtime
 
 
 NOW = datetime(2026, 11, 29, 12, tzinfo=timezone.utc)
@@ -29,7 +36,7 @@ def test_dates_are_uniform_without_replacement_and_reused(tmp_path, monkeypatch)
 		seen.append(list(candidates))
 		assert count == 5
 		return candidates[:5]
-	monkeypatch.setattr(sweep.random.Random, "sample", sample)
+	monkeypatch.setattr(date_samples.random.Random, "sample", sample)
 	first = dates(path)
 	assert seen == [pool]
 	assert len(first["end_dates"]) == len(set(first["end_dates"])) == 5
@@ -65,64 +72,79 @@ def test_modified_date_file_is_rejected(tmp_path):
 		dates(path)
 
 
-def test_plan_pairs_five_dates_across_three_ranges_and_architectures(tmp_path, monkeypatch):
+def test_plan_pairs_dates_and_seeds_across_parameter_sets(tmp_path, monkeypatch):
 	monkeypatch.setattr(sweep, "resolve_simulation", lambda *args: pytest.fail("Planning must not read the database"))
 	options = sweep.SweepOptions(tmp_path / "dates.json", ("183d", "1y", "2y"),
 		hidden_layers=((64,64), (128,128,64), (128,256)), date_start="2024-01-01", date_end="2024-12-31",
-		trials=5, seed=3, output_directory=tmp_path / "first", plan_only=True)
+		datetrials=5, seedtrials=2, seed=3, output_directory=tmp_path / "first", plan_only=True)
 	plan = sweep.run_sweep(options)
-	assert plan["total_trials"] == 45
+	assert plan["total_trials"] == 90
+	service = RunDirectoryService(tmp_path)
+	parent = service.read("first")
+	assert parent.operation is RunOperation.SWEEP
+	children = service.children("first")
+	assert len(children) == 9
 	end_dates = json.loads(options.dates_file.read_text())["end_dates"]
-	for duration in options.training_ranges:
-		for widths in options.hidden_layers:
-			cells = [c for c in plan["trials"] if c["training_range"] == duration and tuple(c["hidden_layers"]) == widths]
-			assert [c["training_end"] for c in cells] == end_dates
-	assert (tmp_path / "first" / "summary.csv").is_file()
+	for child in children:
+		trials = service.children(child.run_id)
+		assert len(trials) == 10
+		assert {t.manifest.original_configuration["training_end"] for t in trials} == set(end_dates)
+		assert {t.manifest.original_configuration["seed_offset"] for t in trials} == {0,1}
+		assert all(t.manifest.status is RunStatus.PENDING for t in trials)
+		assert (child.path / "trial1" / "manifest.json").is_file()
 	second = sweep.run_sweep(replace(options, output_directory=tmp_path / "second", hidden_layers=((32,32),), date_start=None, date_end=None))
-	assert second["total_trials"] == 15 and second["dates_id"] == plan["dates_id"]
+	assert second["total_trials"] == 30 and second["dates_id"] == plan["dates_id"]
 
 
 def test_failed_trial_is_recorded_without_resampling_or_stopping_the_matrix(simulation, tmp_path, monkeypatch):
 	seen = []
 	result = simulation.run()
+	request = simulation.request
+	config = SimulationConfiguration(SourceConfig(request.source,tmp_path / "data",tmp_path / "db.id"), request.features,
+		request.start,request.end,request.allocation.policy,request.start,request.initial_capital,request.decision_lead,
+		simulation.samples.publication,simulation.calendar.session(request.end).closes_at,request.eligibility,request.top_k,
+		request.execution,WalkForwardConfiguration(date(2024,7,2),date(2024,7,2),request.decision_lead,simulation.configuration,1))
 	def resolve(settings):
 		seen.append(settings)
 		assert (tmp_path / "dates.json").exists()
 		if len(seen) == 1:
 			raise RuntimeError("secret-connection-detail")
-		return SimpleNamespace(source=SimpleNamespace(calendar_id="XNYS"), start=result.request.start, end=result.request.end), object()
+		return config, SimulationOptions(EvaluationPolicy.TRAIN_THEN_SIMULATE, artifacts_directory=tmp_path / "placeholder")
 	monkeypatch.setattr(sweep, "resolve_simulation", resolve)
-	monkeypatch.setattr(sweep, "assemble_and_simulate", lambda *args: result)
-	options = sweep.SweepOptions(tmp_path / "dates.json", ("183d", "1y", "2y"), trials=5,
+	monkeypatch.setattr(simulation_runtime, "_assemble_and_simulate", lambda *args: result)
+	options = sweep.SweepOptions(tmp_path / "dates.json", ("183d", "1y", "2y"), datetrials=5,
 		date_start="2024-01-01", date_end="2024-12-31", output_directory=tmp_path / "out")
 	plan = sweep.run_sweep(options)
-	assert len(seen) == 15 and len({s.artifacts_directory for s in seen}) == 15
-	assert len({s.runs_root for s in seen}) == 15
-	assert plan["counts"] == {"failed": 1, "complete": 14, "incomplete": 0}
-	assert not plan["complete"]
-	assert "secret" not in (tmp_path / "out" / "summary.json").read_text()
-	assert (tmp_path / "out" / plan["trials"][0]["id"] / "failure.json").is_file()
-	assert len(list((tmp_path / "out").glob("*/simulation.json"))) == 14
-	with pytest.raises(ValueError, match="not empty"):
+	assert len(seen) == 15
+	service = RunDirectoryService(tmp_path)
+	trials = [r for r in service.list_runs() if r.manifest.operation is RunOperation.TRIAL]
+	assert sum(t.manifest.status is RunStatus.FAILED for t in trials) == 1
+	assert sum(t.manifest.status is RunStatus.COMPLETED for t in trials) == 14
+	assert not plan["complete"] and not plan["successful"]
+	assert service.read("out").status is RunStatus.FAILED
+	assert "secret" not in (tmp_path / "out" / "reports" / "group.json").read_text()
+	assert len(list((tmp_path / "out").glob("*/trial*/reports/simulation.json"))) == 14
+	with pytest.raises(ValueError, match="already exists"):
 		sweep.run_sweep(options)
 
 
 def test_range_units_and_leap_year_start_dates(tmp_path):
-	options = sweep.SweepOptions(tmp_path / "dates.json", ("183d", "1y", "2y"), date_start="2024-02-29", date_end="2024-02-29", trials=1,
+	options = sweep.SweepOptions(tmp_path / "dates.json", ("183d", "1y", "2y"), date_start="2024-02-29", date_end="2024-02-29", datetrials=1,
 		output_directory=tmp_path / "out", plan_only=True)
-	plan = sweep.run_sweep(options)
-	assert [c["training_start"] for c in plan["trials"]] == ["2023-08-30", "2023-02-28", "2022-02-28"]
+	sweep.run_sweep(options)
+	trials = [r.manifest for r in RunDirectoryService(tmp_path).list_runs() if r.manifest.operation is RunOperation.TRIAL]
+	assert {c.original_configuration["training_start"] for c in trials} == {"2023-08-30", "2023-02-28", "2022-02-28"}
 
 
 def test_cli_plan_only_supports_relative_date_window(tmp_path, capsys):
 	assert cli.main(["--dates-file", str(tmp_path / "dates.json"), "--training-ranges", "183d", "1y", "2y",
-		"--date-start", "-3y", "--date-end", "2024-12-31", "--trials", "5", "--hidden-layers", "128,256",
+		"--date-start", "-3y", "--date-end", "2024-12-31", "--datetrials", "5", "--seedtrials", "2", "--hidden-layers", "128,256",
 		"--simulation-period", "5d", "--plan-only", "--output-directory", str(tmp_path / "plan")]) == 0
-	assert json.loads(capsys.readouterr().out)["total_trials"] == 15
+	assert json.loads(capsys.readouterr().out)["total_trials"] == 30
 
 
-@pytest.mark.parametrize("flags", [["--training-ranges", "0d"], ["--training-ranges", "1m"], ["--training-ranges", "1y", "--trials", "0"],
-	["--training-ranges", "1y", "--hidden-layers", "128,0"], ["--training-ranges", "1y", "--simulation-period", "0d"]])
+@pytest.mark.parametrize("flags", [["--training-ranges", "0d"], ["--training-ranges", "1m"], ["--training-ranges", "1y", "--datetrials", "0"],
+	["--training-ranges", "1y", "--seedtrials", "0"], ["--training-ranges", "1y", "--hidden-layers", "128,0"], ["--training-ranges", "1y", "--simulation-period", "0d"]])
 def test_invalid_cli_inputs_fail_before_planning(flags):
 	with pytest.raises(SystemExit) as error:
 		cli.parse_args(["--dates-file", "dates.json", *flags])

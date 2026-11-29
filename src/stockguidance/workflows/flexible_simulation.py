@@ -4,7 +4,6 @@ from datetime import date, timedelta
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 from stockguidance.artifacts.contracts import ArtifactReference
 from stockguidance.artifacts.ensembles import LoadedEnsemble, load_ensemble
@@ -128,6 +127,7 @@ def resolve_simulation(arguments: Any) -> tuple[SimulationConfiguration, Simulat
 		data_loading=HistoryLoadOptions.decode(base.get("data_loading")),prepared_history=prepared_history)
 	artifacts_directory = None
 	if policy is not EvaluationPolicy.FIXED:
-		artifacts_directory = arguments.artifacts_directory or (setup.runs_root or Path("runs")) / "simulation-models" / uuid4().hex
+		# Execution assigns each trial its own directory before fitting.
+		artifacts_directory = arguments.artifacts_directory or Path("artifacts")
 	options = SimulationOptions(policy, arguments.artifact, artifact_id, ArtifactKind(arguments.artifact_kind), artifacts_directory)
 	return result, options

@@ -135,9 +135,14 @@ class RunDirectoryService:
 			self.read(config.parent_run_id)
 		self.runs_root.mkdir(parents=True, exist_ok=True)
 		for _ in range(8):
-			candidate = run_id or self._new_run_id(config.operation)
+			name = run_id or self._new_run_id(config.operation)
+			_validate_run_id(name)
+			if "/" in name or name in ("artifacts", "checkpoints", "reports"):
+				raise ValueError("New run names must identify one nonreserved directory")
+			candidate = name if config.parent_run_id is None else f"{config.parent_run_id}/{name}"
 			_validate_run_id(candidate)
-			path = self.runs_root / candidate
+			base = self.runs_root if config.parent_run_id is None else self.handle(config.parent_run_id).directory
+			path = base / name
 			try:
 				path.mkdir()
 			except FileExistsError:
@@ -182,6 +187,9 @@ class RunDirectoryService:
 		manifest = RunManifest.from_mapping(_safe_json_load(path / _MANIFEST_NAME))
 		if manifest.run_id != run_id:
 			raise ValueError("Manifest run ID does not match its directory")
+		expected_parent = run_id.rsplit("/", 1)[0] if "/" in run_id else None
+		if manifest.parent_run_id != expected_parent:
+			raise ValueError("Manifest parent does not match its directory")
 		if manifest.parent_run_id is not None:
 			self._read(manifest.parent_run_id, ancestors | {run_id})
 		return manifest
@@ -199,24 +207,32 @@ class RunDirectoryService:
 	def list_runs(self, *, include_invalid: bool = True) -> tuple[RunSummary, ...]:
 		if not self.runs_root.exists():
 			return ()
+		paths = {path.parent for path in self.runs_root.rglob(_MANIFEST_NAME)}
+		paths.update(candidate for candidate in self.runs_root.iterdir() if candidate.is_dir())
+		return self._summaries(paths, include_invalid=include_invalid)
+
+	def _summaries(self, paths: set[Path], *, include_invalid: bool) -> tuple[RunSummary, ...]:
 		items: list[RunSummary] = []
-		for path in sorted((candidate for candidate in self.runs_root.iterdir() if candidate.is_dir()), key=lambda candidate: candidate.name):
+		for path in sorted(paths):
+			run_id = path.relative_to(self.runs_root).as_posix()
 			manifest_path = path / _MANIFEST_NAME
 			if not manifest_path.exists():
 				if include_invalid:
-					items.append(RunSummary(path.name, path, False, error="Run directory has no manifest"))
+					items.append(RunSummary(run_id, path, False, error="Run directory has no manifest"))
 				continue
 			try:
-				manifest = self.read(path.name)
+				manifest = self.read(run_id)
 			except ValueError as error:
 				if include_invalid:
-					items.append(RunSummary(path.name, path, False, error="Invalid or incomplete run manifest"))
+					items.append(RunSummary(run_id, path, False, error="Invalid or incomplete run manifest"))
 				continue
-			items.append(RunSummary(path.name, path, True, manifest))
+			items.append(RunSummary(run_id, path, True, manifest))
 		return tuple(items)
 
 	def children(self, parent_run_id: str, *, include_invalid: bool = False) -> tuple[RunSummary, ...]:
-		return tuple(item for item in self.list_runs(include_invalid=include_invalid) if item.manifest is not None and item.manifest.parent_run_id == parent_run_id)
+		parent = self._run_directory(parent_run_id)
+		paths = {path for path in parent.iterdir() if path.is_dir() and path.name not in ("artifacts", "reports", "checkpoints")}
+		return self._summaries(paths, include_invalid=include_invalid)
 
 	def start(self, run_id: str) -> RunManifest:
 		return self._transition(run_id, RunStatus.RUNNING)
@@ -315,8 +331,6 @@ class RunDirectoryService:
 
 	def _run_directory(self, run_id: str) -> Path:
 		_validate_run_id(run_id)
-		if Path(run_id).name != run_id:
-			raise ValueError("Run ID must identify one child directory")
 		path = (self.runs_root / run_id).resolve()
 		try:
 			path.relative_to(self.runs_root)

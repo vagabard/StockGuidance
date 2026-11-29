@@ -8,10 +8,13 @@ from stockguidance.market_data.identity import decode_source, mapping
 from stockguidance.portfolio.policy import AllocationPolicy, CashRestRule
 from stockguidance.recommendations.configuration import RefreshMode
 from stockguidance.simulation.configuration import EvaluationPolicy
+from stockguidance.runs.contracts import RunOperation, RunStatus
+from stockguidance.portfolio.serialization import decimal_text
 from stockguidance.targets.specification import ExecutionPrice, HoldingHorizon, TargetSpec, TargetTransform
 
 
 class ReportKind(StrEnum):
+	GROUP = "stockguidance-run-group-1"
 	TRAINING = "stockguidance-training-1"
 	RECOMMENDATION = "stockguidance-recommendation-1"
 	RECOMMENDATION_V2 = "stockguidance-recommendation-2"
@@ -35,6 +38,18 @@ def load_report(path: Path) -> ReportDocument:
 	kind = ReportKind(str(fields.get("schema")))
 	if type(fields.get("successful")) is not bool:
 		raise ValueError("A report must state its success status")
+	if kind is ReportKind.GROUP:
+		RunOperation(str(fields["operation"]))
+		if type(fields.get("complete")) is not bool:
+			raise ValueError("A group report must state its completion status")
+		for child in object_rows(fields["children"]):
+			RunStatus(str(child["status"]))
+			mapping(child["parameters"])
+			metrics = mapping(child["metrics"])
+			for name in ("total_return", "mean_return", "median_return", "minimum_return", "maximum_return"):
+				if metrics.get(name) is not None:
+					decimal_text(metrics[name])
+		return ReportDocument(path, kind, fields)
 	if kind is not ReportKind.TRAINING:
 		_validate_model_semantics(fields)
 		if kind in (ReportKind.SIMULATION, ReportKind.SIMULATION_V2):

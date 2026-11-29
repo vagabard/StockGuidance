@@ -163,11 +163,55 @@ flexible recommendation. `--dbinfo-file`, `--data-root`, `--runs-root`,
 `--tickers`, `--trim-dollar-volume-percent`, `--volume-sample-sessions` and
 `--minimum-transactions` have the recommendation meanings. Portfolio controls
 are `--capital` (default `1000.00`), `--top-k` (default 5), `--fee-per-fill`
-(default `0.00`) and `--allocation-policy`. New models are saved to a unique
-`runs/simulation-models/<id>/pre-evaluation.sgmodel`, or the selected
-`--artifacts-directory`. Every assembled run also saves its report under
-`runs/simulation-<id>/reports/simulation.json`. Open that report or the redirected
-`output/simulation-result.json` in the report viewer.
+(default `0.00`) and `--allocation-policy`. Every simulation creates a parameter-set
+run containing `trial1/`, even when no trial options are supplied. Reports live
+under `runs/simulation-<id>/trial1/reports/simulation.json`; fitted models live
+under that trial's `artifacts/`. Trial directories own model outputs; the older
+separate `simulation-models` directory is no longer used.
+
+### Date and seed trials
+
+Both simulation commands accept `--datetrials N` and `--seedtrials M`. They
+execute N × M independent portfolios per parameter set. With neither option,
+a standalone simulation uses its requested dates and training seed once.
+`--seedtrials M` uses the configured training seed, then seed+1 through seed+M-1,
+on the same dates. Each seed trial trains a fresh model and starts with fresh
+capital. Multiple seed trials require a training-based policy; fixed artifacts
+already have a fixed training seed.
+
+`--datetrials N` samples N distinct historical exchange sessions, using
+`--date-start` / `--date-end` as the inclusive sampling window (default last
+year). Each sampled session is immediately before evaluation. For flexible
+training inputs, a relative `--start-date=-1y` is resolved against each sampled
+training end; an absolute start remains absolute. Complete simulation JSON
+moves its evaluation and training windows together, preserving its evaluation
+session count and calendar-day training offsets. Fixed models retain their
+artifact and universe, and each trial must still begin after the artifact's
+training period. A date violating model chronology fails visibly; it is not
+replaced by a different sampled date.
+
+`--seed` controls date sampling, independently of training seeds. Optional
+`--dates-file` saves/reuses the date set; otherwise it is saved within the run.
+Existing files are reused exactly. Without an explicit count, a reused file
+supplies its count; a newly generated file defaults to one date.
+
+For five dates and three training seeds at each date:
+
+```powershell
+& .\.venv\Scripts\python.exe -m stockguidance.cli.simulate `
+  --start-date=-1y --simulation-period 5d `
+  --datetrials 5 --seedtrials 3 --date-start=-3y `
+  --dates-file output/trial-dates.json
+```
+
+Parent `reports/group.json` files summarize children. Completed, complete trial
+returns contribute to means and medians; failed, incomplete and unfinished trials
+remain visible with counts and statuses. Returns are independent period returns,
+not compounded. The reports GUI and `inspect_runs` discover all levels from the
+same runs root; there is no separate sweep-directory scanner. Multi-trial CLI
+output is the common group report; the default single-trial CLI still prints its
+detailed simulation report. `--format text` applies to the default single trial;
+explicit date/seed trial requests print the group report as JSON.
 
 The complete JSON interface below remains available for explicit fixed and
 chronological retraining policies.
@@ -186,7 +230,7 @@ one network, this runs **15 independent train/simulation pairs**:
 ```powershell
 & .\.venv\Scripts\python.exe -m stockguidance.cli.simulate_sweep `
   --dates-file output/trial-dates.json `
-  --date-start -3y --trials 5 --seed 42 `
+  --date-start -3y --datetrials 5 --seed 42 `
   --training-ranges 183d 1y 2y `
   --simulation-period 5d `
   --hidden-layers 64,64
@@ -226,21 +270,40 @@ training seed) come from optional `--config` using recommendation settings.
 settings. Single simulations also accept `--hidden-layers 128,128,64` for a new
 fit. Existing artifacts retain their own architecture.
 
+Add `--seedtrials 3` to run three training seeds for each selected date and
+parameter set. The dates and seed offsets are paired across all parameter sets.
+The default seed-trial count is one. New sweeps default to one date unless
+`--datetrials` or a reused dates file supplies another count.
+
 Add `--plan-only` to save dates and the full matrix without accessing the
 database or training. Reuse the same dates file for the actual run. By default
-every invocation creates a new `output/simulation-sweeps/<id>` directory;
-`--output-directory` selects an explicit new or empty directory. Existing
-results are never overwritten. Each directory contains:
+each invocation creates `runs/sweep-<id>`; `--runs-root` changes the collection
+root and `--output-directory` selects an explicit new sweep directory. The
+hierarchy is:
 
-- `dates.json` and `settings.json`: the frozen dates and shared settings.
-- `summary.json` and `summary.csv`: every combination, status, date range,
-  architecture, final equity, total return, artifact identities and report paths
-  (artifact identities are in JSON). Summaries are updated after each cell.
-- A directory per cell with its model, saved run and viewer-compatible
-  `simulation.json`, or a `failure.json` when setup fails.
+```text
+runs/sweep-<id>/
+  manifest.json
+  dates.json
+  settings.json
+  reports/group.json
+  simulation-range-1y-layers-64-64/
+    manifest.json
+    reports/group.json
+    trial1/
+      manifest.json
+      artifacts/pre-evaluation.sgmodel
+      reports/simulation.json
+    trial2/
+      ...
+```
+
+Each simulation child owns one training range and architecture; each trial owns
+one date/seed combination. All levels use the common run manifest, lifecycle,
+and discovery. No old-layout migration or compatibility scanning is provided.
 
 Trials run sequentially and failures are recorded while the remaining cells
-continue. An interrupted cell remains marked `running` in the saved summary;
+continue. An interrupted cell remains marked `running` in its manifest;
 there is no automatic resume. Exit 0 means all cells completed, or a successful
 plan-only request; exit 1 means a failed/incomplete sweep; exit 2 means an
 invalid planning request. Uniform sampling uses the exchange calendar rather
@@ -442,11 +505,11 @@ the engine's existing explicit accounting semantics.
 `simulation.orchestration.simulate_paired` runs alternate-session and
 staggered-half schedules against one memoized forecast set and independent
 portfolios. `simulation.persistence.replay_saved_simulation` creates a REPLAY
-child run and consumes only saved scores and execution quotes; it does not load
+container with `trial1` beneath the selected source trial and consumes only saved scores and execution quotes; it does not load
 a model, query a database, or contact a provider. A changed allocation schedule
 requires saved scores for every affected session, and a changed top-n requires
 the full saved model universe. `rerun_pinned_simulation` creates a separate
-RERUN child using explicitly supplied typed score/price sources and records the
+RERUN container with `trial1` using explicitly supplied typed score/price sources and records the
 chosen data revision; it never mutates the parent run.
 
 Failure manifests retain the exception type and message for local diagnosis;

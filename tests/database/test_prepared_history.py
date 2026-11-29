@@ -253,7 +253,7 @@ def test_flexible_train_and_existing_model_simulations_use_database_selection(pr
 	assert fresh["features"]["ticker_ids"] == [3,17,29]
 	assert len(fresh["training_runs"]) == 1
 	assert [r["session"] for r in fresh["equity"]] == [f"2024-07-{d:02}" for d in (8,9,10,11,12)]
-	artifact = next((tmp_path / "saved").glob("simulation-models/*/pre-evaluation.sgmodel"))
+	artifact = next((tmp_path / "saved").glob("simulation-*/trial1/artifacts/pre-evaluation.sgmodel"))
 	# Training ends Friday July 5; omitting the start resumes Monday July 8.
 	assert cli.main(["--artifact", str(artifact), "--simulation-period", "5d", *common]) == 0
 	fixed = json.loads(capsys.readouterr().out)
@@ -285,20 +285,25 @@ def test_independent_sweep_fits_every_date_range_and_architecture(prepared_store
 	config = tmp_path / "config.json"
 	config.write_text(json.dumps({"features": {"lookback_sessions": 1}, "retraining": {"training": {"epochs": 1, "device": "cpu"}, "model": {"hidden_widths": [64,64]}}}), encoding="utf-8")
 	plan = run_sweep(SweepOptions(tmp_path / "dates.json", ("3d", "4d"), hidden_layers=((2,), (3,2)),
-		simulation=SimulationSetup(config=config, simulation_period=2, top_k=1), date_start="2024-07-08", date_end="2024-07-09", trials=2,
+		simulation=SimulationSetup(config=config, simulation_period=2, top_k=1), date_start="2024-07-08", date_end="2024-07-09", datetrials=2,
 		output_directory=tmp_path / "sweep"))
 	assert plan["complete"] and plan["total_trials"] == 8
-	assert plan["counts"] == {"complete": 8, "failed": 0, "incomplete": 0}
+	assert plan["counts"] == {"completed": 4, "failed": 0, "pending": 0, "running": 0}
+	from stockguidance.runs import RunDirectoryService, RunOperation
+	service = RunDirectoryService(tmp_path)
+	trials = [item for item in service.list_runs(include_invalid=False) if item.manifest.operation is RunOperation.TRIAL]
+	assert len(trials) == 8
 	paths = []
-	for trial in plan["trials"]:
-		report = json.loads(Path(trial["report"]).read_text())
+	for trial in trials:
+		report = json.loads((trial.path / "reports/simulation.json").read_text())
 		assert len(report["training_runs"]) == 1 and len(report["equity"]) == 2
-		assert trial["initial_capital"] == "1000.00"
-		assert len(trial["artifacts"]) == 1
-		path = Path(trial["artifacts"][0]["path"])
+		assert report["initial_portfolio"]["initial_capital"] == "1000.00"
+		assert len(trial.manifest.artifacts) == 1
+		path = Path(report["training_runs"][0]["result"]["artifact"]["path"])
 		paths.append(path)
-		assert list(load_artifact(path).metadata.model.hidden_widths) == trial["hidden_layers"]
-		assert report["start_session"] == ("2024-07-09" if trial["training_end"] == "2024-07-08" else "2024-07-10")
+		parameters = service.read(trial.manifest.parent_run_id).original_configuration
+		assert list(load_artifact(path).metadata.model.hidden_widths) == parameters["hidden_layers"]
+		assert report["start_session"] == ("2024-07-09" if trial.manifest.original_configuration["training_end"] == "2024-07-08" else "2024-07-10")
 	assert len(set(paths)) == 8
 	assert all(sql.lstrip().split()[0] in {"SELECT", "START"} for sql,_ in db.statements)
 
@@ -326,10 +331,10 @@ def test_sweep_selects_complete_training_and_simulation_universe_before_fitting(
 	db.sql("UPDATE raw_stock_data SET transactions=NULL WHERE ticker_id=17 AND date_id=?", (calendar.session(date(2024,7,10)).sequence,))
 	plan = run_sweep(SweepOptions(tmp_path / "dates.json", ("3d",), hidden_layers=((2,),),
 		simulation=SimulationSetup(config=config, simulation_period=5, top_k=1, allocation_policy="staggered_halves"),
-		date_start="2024-07-05", date_end="2024-07-05", trials=1, output_directory=tmp_path / "sweep"))
-	trial = plan["trials"][0]
-	assert trial["status"] == "complete"
-	report = json.loads(Path(trial["report"]).read_text())
+		date_start="2024-07-05", date_end="2024-07-05", datetrials=1, output_directory=tmp_path / "sweep"))
+	assert plan["complete"]
+	trial_path, = (tmp_path / "sweep").glob("*/trial1/reports/simulation.json")
+	report = json.loads(trial_path.read_text())
 	assert report["successful"] and report["complete"]
 	assert len(report["training_runs"]) == 1 and len(report["equity"]) == 5
 	assert report["features"]["ticker_ids"] == [3]
@@ -339,7 +344,7 @@ def test_sweep_selects_complete_training_and_simulation_universe_before_fitting(
 	assert selection["coverage_scope"] == "training_and_simulation"
 	assert selection["exclusions"]["close"] == [29]
 	assert selection["exclusions"]["transactions"] == [17]
-	model = load_artifact(Path(trial["artifacts"][0]["path"]))
+	model = load_artifact(Path(report["training_runs"][0]["result"]["artifact"]["path"]))
 	assert model.metadata.semantics.features.ticker_ids == (3,)
 	assert model.metadata.training.last_exit == date(2024,7,5)
 	assert len([sql for sql,_ in db.statements if sql.startswith("SELECT date_id,ticker_id,close,")]) == 1

@@ -315,7 +315,7 @@ def run(output_dir: Path) -> dict[str, object]:
 	parent_summary = []
 	for item in runs.list_runs(include_invalid=False):
 		manifest = item.manifest
-		if manifest is not None and manifest.operation is RunOperation.SIMULATION and manifest.results.get("paired_children"):
+		if manifest is not None and manifest.operation is RunOperation.SWEEP and manifest.results.get("paired_children"):
 			parent_summary.append(item)
 	if len(parent_summary) != 1 or parent_summary[0].manifest is None:
 		raise AssertionError("Stage 12 paired simulation parent was not persisted")
@@ -324,7 +324,7 @@ def run(output_dir: Path) -> dict[str, object]:
 	if not isinstance(children, list) or any(not isinstance(item, str) for item in children):
 		raise AssertionError("Stage 12 paired simulation children are not recorded")
 	child_ids = tuple(children)
-	alternate_id = child_ids[0]
+	alternate_id = f"{child_ids[0]}/trial1"
 	replay = replay_saved_simulation(runs, alternate_id, request, _boundary(source_identity, calendar, raw_preview.plan, clock), calendar)
 	if tuple(item.total_equity for item in replay.valuations) != tuple(item.total_equity for item in paired.alternate_sessions.valuations):
 		raise AssertionError("Offline replay changed the original marked equity")
