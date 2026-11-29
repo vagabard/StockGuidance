@@ -57,7 +57,7 @@ class SimulationSetup:
 
 
 def resolve_simulation(arguments: Any) -> tuple[SimulationConfiguration, SimulationOptions]:
-	"""Freeze training-window membership before looking at evaluation outcomes."""
+	"""Select complete training/evaluation coverage before fitting a new model."""
 	policy = EvaluationPolicy(arguments.model_policy)
 	setup = load_setup(arguments.config, start=arguments.start_date or ("-1y" if policy is EvaluationPolicy.FIXED else None), end=arguments.end_date,
 		tickers=None if arguments.tickers is None else tuple(v for item in arguments.tickers for v in item.split(",") if v),
@@ -74,6 +74,7 @@ def resolve_simulation(arguments: Any) -> tuple[SimulationConfiguration, Simulat
 		setup = replace(setup, template=base)
 	now = SystemClock().now()
 	retraining = None
+	prepared_history = None
 	artifact_id = arguments.artifact_id
 	if policy is EvaluationPolicy.FIXED:
 		kind = ArtifactKind(arguments.artifact_kind)
@@ -98,7 +99,10 @@ def resolve_simulation(arguments: Any) -> tuple[SimulationConfiguration, Simulat
 		publication = DailyPublicationPolicy(timedelta(minutes=publication_settings.get("delay_minutes", 0)), publication_settings.get("evidence", "Current validated historical data; market-session chronology"))
 		eligibility = EligibilityPolicy(setup.minimum_transactions if setup.minimum_transactions is not None else base.get("eligibility", {}).get("minimum_transactions", 0))
 	else:
-		configuration, _ = resolve_setup(setup, RecommendationOptions(ModelRefreshPolicy.RETRAIN, Path("model.sgmodel")))
+		configuration, _ = resolve_setup(setup, RecommendationOptions(ModelRefreshPolicy.RETRAIN, Path("model.sgmodel")),
+			simulation_horizon=arguments.simulation_period,
+			simulation_start=None if arguments.simulation_start_date is None else date.fromisoformat(arguments.simulation_start_date))
+		prepared_history = getattr(configuration,"prepared_history",None)
 		source, features, target = configuration.source, configuration.features, configuration.target
 		settings = configuration.retraining
 		assert settings is not None
@@ -121,7 +125,7 @@ def resolve_simulation(arguments: Any) -> tuple[SimulationConfiguration, Simulat
 		decimal_text(arguments.capital or "1000.00"), lead, publication, now, eligibility,
 		arguments.top_k if arguments.top_k is not None else base.get("top_k", 5), ExecutionPolicy(decimal_text(arguments.fee_per_fill or "0.00")),
 		retraining, horizon_sessions=arguments.simulation_period, runs_root=setup.runs_root, target=target,
-		data_loading=HistoryLoadOptions.decode(base.get("data_loading")))
+		data_loading=HistoryLoadOptions.decode(base.get("data_loading")),prepared_history=prepared_history)
 	artifacts_directory = None
 	if policy is not EvaluationPolicy.FIXED:
 		artifacts_directory = arguments.artifacts_directory or (setup.runs_root or Path("runs")) / "simulation-models" / uuid4().hex

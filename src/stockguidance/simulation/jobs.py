@@ -1,5 +1,5 @@
-from typing import Any
-from dataclasses import dataclass
+from typing import Any, TYPE_CHECKING
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 import json
@@ -21,6 +21,9 @@ from stockguidance.portfolio.precision import ExecutionPolicy, require_money
 from stockguidance.portfolio.serialization import decimal_text
 from stockguidance.recommendations.eligibility import EligibilityPolicy
 from stockguidance.training.configuration import TrainingConfig
+
+if TYPE_CHECKING:
+	from stockguidance.datasets.prepared import PreparedHistory
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,7 @@ class SimulationConfiguration:
 	recommendation_setup: dict[str,Any] | None = None
 	target: TargetSpecification = TargetSpec()
 	data_loading: HistoryLoadOptions = HistoryLoadOptions()
+	prepared_history: "PreparedHistory | None" = field(default=None,repr=False,compare=False)
 
 	def __post_init__(self) -> None:
 		require_money(self.initial_capital, "initial capital")

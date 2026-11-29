@@ -28,8 +28,9 @@ def test_fixed_cli_reads_model_identity_and_preserves_ticker_order(simulation, s
 def test_train_once_cli_reuses_recommendation_selection_and_fits_once(simulation, simulation_json, tmp_path, monkeypatch, capsys):
 	source = SourceConfig(simulation.request.source, Path(simulation_json["data_root"]), Path(simulation_json["database_config"]))
 	seen = []
-	def resolve(setup, options):
+	def resolve(setup, options, **coverage):
 		seen.append(setup)
+		assert coverage == {"simulation_horizon": 5, "simulation_start": None}
 		assert setup.selection.ticker_ids is None and setup.selection.tickers is None
 		return SimpleNamespace(source=source, features=simulation.request.features, target=simulation.request.target,
 			retraining=RetrainingConfiguration(date(2024, 7, 2), date(2024, 7, 2), timedelta(minutes=30), simulation.configuration),

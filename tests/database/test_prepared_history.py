@@ -303,9 +303,10 @@ def test_independent_sweep_fits_every_date_range_and_architecture(prepared_store
 	assert all(sql.lstrip().split()[0] in {"SELECT", "START"} for sql,_ in db.statements)
 
 
-def test_sweep_trains_despite_missing_later_observations_and_reports_skips(prepared_store, tmp_path, monkeypatch, capsys):
+def test_sweep_selects_complete_training_and_simulation_universe_before_fitting(prepared_store, tmp_path, monkeypatch, capsys):
 	import json
 	from pathlib import Path
+	from stockguidance.artifacts.loading import load_artifact
 	from stockguidance.database.table_names import load_table_names
 	from stockguidance.workflows import flexible_recommendation, flexible_simulation, simulation_runtime
 	from stockguidance.workflows.flexible_simulation import SimulationSetup
@@ -315,26 +316,33 @@ def test_sweep_trains_despite_missing_later_observations_and_reports_skips(prepa
 	for module in (flexible_recommendation, flexible_simulation, simulation_runtime):
 		monkeypatch.setattr(module, "source_from_database", lambda *args: (source, load_table_names()))
 		monkeypatch.setattr(module, "MySQLConnectionFactory", lambda: db)
+	monkeypatch.setattr(simulation_runtime, "load_prepared_history", lambda *args, **kwargs: pytest.fail("Prepared training/simulation history must be reused"))
 	config = tmp_path / "config.json"
 	config.write_text(json.dumps({"features": {"lookback_sessions": 1}, "training": {"epochs": 1, "device": "cpu"}}), encoding="utf-8")
 	# Training ends July 5. T29 has no row on the first evaluation day,
-	# July 8, and T17's July 10 liquidity is unavailable. Neither changes
-	# the training universe, and later decisions must visibly skip.
+	# July 8, and T17's July 10 liquidity is unavailable. Both must be
+	# removed before fitting, leaving T3 present for every session.
 	db.sql("DELETE FROM raw_stock_data WHERE ticker_id=29 AND date_id=?", (calendar.session(date(2024,7,8)).sequence,))
 	db.sql("UPDATE raw_stock_data SET transactions=NULL WHERE ticker_id=17 AND date_id=?", (calendar.session(date(2024,7,10)).sequence,))
 	plan = run_sweep(SweepOptions(tmp_path / "dates.json", ("3d",), hidden_layers=((2,),),
 		simulation=SimulationSetup(config=config, simulation_period=5, top_k=1, allocation_policy="staggered_halves"),
 		date_start="2024-07-05", date_end="2024-07-05", trials=1, output_directory=tmp_path / "sweep"))
 	trial = plan["trials"][0]
-	assert trial["status"] == "incomplete"
+	assert trial["status"] == "complete"
 	report = json.loads(Path(trial["report"]).read_text())
-	assert report["successful"] and not report["complete"]
+	assert report["successful"] and report["complete"]
 	assert len(report["training_runs"]) == 1 and len(report["equity"]) == 5
-	assert report["features"]["ticker_ids"] == [3,17,29]
-	assert any(e["kind"] == "skipped_decision" and e["session"] == "2024-07-09" for e in report["events"])
-	assert any(e["kind"] == "skipped_decision" and e["session"] == "2024-07-11" for e in report["events"])
-	assert report["execution_evidence"][0]["issues"] == [{"ticker_id":29,"state":"missing"}]
-	assert report["data_preparation"]["selection"]["universe_preserved"]
+	assert report["features"]["ticker_ids"] == [3]
+	assert not any(e["kind"] == "skipped_decision" for e in report["events"])
+	assert all(not frame["issues"] for frame in report["execution_evidence"])
+	selection = report["data_preparation"]["selection"]
+	assert selection["coverage_scope"] == "training_and_simulation"
+	assert selection["exclusions"]["close"] == [29]
+	assert selection["exclusions"]["transactions"] == [17]
+	model = load_artifact(Path(trial["artifacts"][0]["path"]))
+	assert model.metadata.semantics.features.ticker_ids == (3,)
+	assert model.metadata.training.last_exit == date(2024,7,5)
+	assert len([sql for sql,_ in db.statements if sql.startswith("SELECT date_id,ticker_id,close,")]) == 1
 	assert "1 fit(s)" in capsys.readouterr().err
 
 

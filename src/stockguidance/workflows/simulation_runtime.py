@@ -99,12 +99,12 @@ def _target_simulation(configuration: SimulationConfiguration, arguments: Simula
 	all_decisions = tuple(sorted((*training_decisions, *evaluation_decisions), key=lambda item: item.entry_session.sequence))
 	scope = required_session_scope(calendar, all_decisions, configuration.features, request.target, include_labels=configuration.retraining is not None, extra_sessions=tuple(calendar.sessions(configuration.start, end)))
 	boundary = boundary_for_scope(source, calendar, scope, configuration.audit_cutoff)
-	history = load_prepared_history(source, connect, calendar, all_decisions, request.features, request.target,
+	history = configuration.prepared_history or load_prepared_history(source, connect, calendar, all_decisions, request.features, request.target,
 		label_decisions=tuple(d for d in all_decisions if d.exit_session.session_date <= end),
 		extra_sessions=tuple(calendar.sessions(configuration.start,end)),
 		transaction_sessions=tuple(d.previous_session for d in evaluation_decisions),table_names=names,options=configuration.data_loading,
-		preserve_universe=True)
-	if history.features != configuration.features:
+		preserve_universe=arguments.model_policy is EvaluationPolicy.FIXED)
+	if history.features != configuration.features and arguments.model_policy is EvaluationPolicy.FIXED:
 		from stockguidance.database.prepared_history import PreparationRequired
 		raise PreparationRequired("The frozen model universe lacks required simulation history; prepare coverage for its tickers without changing the model universe")
 	request = replace(request, features=history.features, availability_policy=AvailabilityPolicy.CURRENT_PREPARED, data_snapshot=None)

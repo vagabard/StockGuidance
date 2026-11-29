@@ -107,7 +107,7 @@ def prepare_raw_history(source: SourceConfig, connect: WriteConnectionFactory, c
 		run_simplified_update(source,connect,calendar,batch,provider=provider,windows=(),clock=clock,table_names=names)
 
 
-def resolve_setup(setup: RecommendationSetup, options: RecommendationOptions, *, connect: WriteConnectionFactory | None=None, clock: Clock | None=None, provider: RawPayloadProvider | None=None) -> tuple[RecommendationConfiguration,RecommendationOptions]:
+def resolve_setup(setup: RecommendationSetup, options: RecommendationOptions, *, connect: WriteConnectionFactory | None=None, clock: Clock | None=None, provider: RawPayloadProvider | None=None, simulation_horizon: int | None=None, simulation_start: date | None=None) -> tuple[RecommendationConfiguration,RecommendationOptions]:
 	connect = connect or MySQLConnectionFactory()
 	clock = clock or SystemClock()
 	base = setup.template or {}
@@ -130,7 +130,7 @@ def resolve_setup(setup: RecommendationSetup, options: RecommendationOptions, *,
 	lookback = custom_features.get("lookback_sessions",20)
 	if type(lookback) is not int or lookback<1:
 		raise ValueError("Feature lookback must be a positive integer")
-	calendar = ExchangeCalendar(source.calendar_id,requested_start-timedelta(days=max(200,(lookback+2)*3)),max(requested_end,now.date())+timedelta(days=30))
+	calendar = ExchangeCalendar(source.calendar_id,requested_start-timedelta(days=max(200,(lookback+2)*3)),max(requested_end,now.date(),simulation_start or requested_end)+timedelta(days=max(30,(simulation_horizon or 0)*5+30)))
 	period = resolve_period(setup.start,setup.end,calendar,now,publication_delay=delay,decision_lead=lead)
 	context = calendar.sessions(calendar.shift(period.sessions[0],-lookback).session_date,period.sessions[-1].session_date)
 	fields = {"ticker_ids":list(setup.selection.ticker_ids or (1,)),"lookback_sessions":lookback,"signal_mode":"previous_close","interval":source.identity.interval.value,
@@ -144,8 +144,30 @@ def resolve_setup(setup: RecommendationSetup, options: RecommendationOptions, *,
 	target = decode_target(base["target"]) if "target" in base else TargetSpec()
 	entries = tuple(DecisionTiming(calendar.shift(s,-1),s,calendar.shift(s,1),s.closes_at-lead) for s in (*period.sessions,period.entry))
 	label_entries = tuple(d for d in entries if d.exit_session.session_date <= period.sessions[-1].session_date)
+	extra_sessions: tuple[TradingSession,...] = ()
+	transaction_sessions: tuple[TradingSession,...] = (calendar.shift(period.entry,-1),)
+	if simulation_horizon is not None:
+		if simulation_horizon < 1:
+			raise ValueError("Simulation horizon must be positive")
+		requested_simulation_start = simulation_start or period.entry.session_date
+		if requested_simulation_start <= period.sessions[-1].session_date:
+			raise ValueError("Simulation must start after the training data end")
+		first_simulation = calendar.sessions(requested_simulation_start,calendar.end)[0]
+		last_simulation = calendar.shift(first_simulation,simulation_horizon-1)
+		if last_simulation.closes_at > now:
+			raise ValueError("The simulation period includes unfinished trading sessions")
+		extra_sessions = calendar.sessions(first_simulation.session_date,last_simulation.session_date)
+		# Retain the training-only label scope: future rows select coverage and
+		# supply inference/fills, never fitting inputs or target outcomes.
+		training_entries = tuple(d for d in entries if d.entry_session.session_date < first_simulation.session_date)
+		evaluation_entries = tuple(DecisionTiming(calendar.shift(s,-1),s,calendar.shift(s,1),s.closes_at-lead) for s in extra_sessions)
+		entries = (*training_entries,*evaluation_entries)
+		transaction_sessions = tuple(d.previous_session for d in evaluation_entries)
 	history = load_prepared_history(source,connect,calendar,entries,features,target,label_decisions=label_entries,
-		selection=setup.selection,transaction_sessions=(calendar.shift(period.entry,-1),),table_names=names,options=HistoryLoadOptions.decode(base.get("data_loading")))
+		selection=setup.selection,transaction_sessions=transaction_sessions,extra_sessions=extra_sessions,table_names=names,options=HistoryLoadOptions.decode(base.get("data_loading")))
+	if simulation_horizon is not None:
+		history.selection.update(coverage_scope="training_and_simulation", training_data_end=str(period.sessions[-1].session_date),
+			simulation_start=str(extra_sessions[0].session_date),simulation_end=str(extra_sessions[-1].session_date))
 	features = history.features
 	selection = history.selection
 	minimum = setup.minimum_transactions

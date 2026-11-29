@@ -150,8 +150,13 @@ dates are skipped; missing observations on an actual exchange session remain
 data preparation errors or reported unavailable decisions/fills. Sessions with
 no eligible orders record a skip and retain cash. Prices are never invented.
 Reports identify current revised history rather than original point-in-time
-replay. Universe selection for a new fit uses the training window and is frozen
-before evaluation history is inspected.
+replay. Before a new fit, ticker coverage is checked across the full training
+window, feature warmup and simulation period, including every required
+previous-session liquidity observation. Only tickers complete over this whole
+scope are retained. Training labels still stop at the training data end;
+simulation outcomes never enter the fit. The loaded history is reused for
+training, forecasts and execution. This universe is selected retrospectively
+using future availability, and does not represent point-in-time membership.
 
 Use optional `--config` for the same feature/model/training settings used by a
 flexible recommendation. `--dbinfo-file`, `--data-root`, `--runs-root`,
@@ -241,15 +246,18 @@ plan-only request; exit 1 means a failed/incomplete sweep; exit 2 means an
 invalid planning request. Uniform sampling uses the exchange calendar rather
 than database coverage: supply prepared history for the longest training range,
 feature warmup and following simulation sessions. Missing data is reported,
-without changing the saved dates. Once a training universe is frozen, individual
-missing simulation observations remain explicit gaps: unavailable inputs skip
-decisions, missing execution prices leave orders unfilled or positions open,
-and affected reports are marked incomplete. These later gaps do not remove
-tickers from the model or prevent its initial fit. Missing whole-session
-preparation still blocks the run. Each trial prints its completion/incomplete
-status and fit count, or the failing stage and a safe error message.
-Automatic ticker selection runs separately
-for each training window, then freezes that model's universe for simulation.
+without changing the saved dates. Before fitting each trial, ticker coverage
+is narrowed over its entire training and simulation period, including required
+warmup, model inputs, liquidity and execution prices. A ticker absent on any
+required session is excluded before the model is built. The same selected
+universe and loaded arrays are then used for training and simulation. This
+retrospective availability selection can favor surviving tickers; training
+outcomes remain limited to the training window. Saved existing models retain
+their original ticker dimensions and report missing later observations as
+skips or missing fills. Missing whole-session preparation still blocks a run.
+Each trial prints its status and fit count, or its failing stage and a safe
+error message. Selection metadata records `coverage_scope:
+training_and_simulation` and the resolved simulation bounds.
 
 Use the configured interpreter after IDE environment discovery. All dates,
 publication delays and paths in this example are **fixture-only**, not live
