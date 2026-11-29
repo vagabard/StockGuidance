@@ -74,7 +74,7 @@ def _score_source(arguments: SimulationOptions, configuration: SimulationConfigu
 	if settings is None or arguments.artifacts_directory is None:
 		raise ValueError("Training-based evaluation requires explicit historical training settings")
 	if policy is EvaluationPolicy.TRAIN_THEN_SIMULATE:
-		return TrainThenSimulateScores(PreEvaluationTraining(training_decisions, settings.configuration, arguments.artifacts_directory), signals)
+		return TrainThenSimulateScores(PreEvaluationTraining(training_decisions, settings.configuration, arguments.artifacts_directory, arguments.checkpoint_path, arguments.resume_from), signals)
 	return ChronologicalModelScores(WalkForwardTraining(training_decisions, settings.configuration, arguments.artifacts_directory, settings.every_buy_decisions), signals)
 
 

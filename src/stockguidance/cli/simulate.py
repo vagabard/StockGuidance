@@ -25,8 +25,24 @@ def hidden_layers(value: str) -> tuple[int, ...]:
 	return tuple(int(width) for width in value.split(","))
 
 
+def epoch_arguments(parser: argparse.ArgumentParser) -> None:
+	parser.add_argument("--epochs", type=int, help="Total training epochs; overrides the configuration")
+	parser.add_argument("--simulate-every", type=int, help="Simulate after this many additional epochs, resuming training through --epochs (train_then_simulate only)")
+
+
+def validate_epochs(parser: argparse.ArgumentParser, arguments: argparse.Namespace) -> None:
+	if any(value is not None and value < 1 for value in (arguments.epochs, arguments.simulate_every)):
+		parser.error("--epochs and --simulate-every must be positive")
+	policy = getattr(arguments, "model_policy", "train_then_simulate")
+	if arguments.epochs is not None and policy == "fixed":
+		parser.error("--epochs requires training")
+	if arguments.simulate_every is not None and policy != "train_then_simulate":
+		parser.error("--simulate-every requires train_then_simulate")
+
+
 def build_parser() -> argparse.ArgumentParser:
 	parser = argparse.ArgumentParser(description="Chronological entry-close to next-session-close simulation with mandatory cash rest.")
+	epoch_arguments(parser)
 	parser.add_argument("--config", type=Path, help="Optional recommendation settings, or a complete simulation JSON")
 	parser.add_argument("--model-policy", choices=[item.value for item in EvaluationPolicy], help="Defaults to fixed with --artifact, otherwise train_then_simulate")
 	parser.add_argument("--start-date", help="Training start, or evaluation start with an existing model; ISO date or -1y/-30d")
@@ -83,6 +99,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 			pass  # The request loader reports invalid configuration below.
 	if arguments.model_policy is None:
 		arguments.model_policy = "fixed" if arguments.artifact is not None else "train_then_simulate"
+	validate_epochs(parser, arguments)
 	if arguments.model_policy == "fixed" and arguments.seedtrials > 1:
 		parser.error("--seedtrials greater than 1 requires training; a fixed artifact has a fixed seed")
 	if arguments.flexible:
@@ -125,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
 		message = "Invalid simulation configuration; entry_open requires its explicit opening feature" if "entry_open" in str(error) else "Invalid simulation configuration"
 		print(json.dumps({"successful": False, "stage": "request", "message": message}))
 		return 2
-	explicit_trials = arguments.datetrials is not None or arguments.dates_file is not None or arguments.seedtrials > 1
+	explicit_trials = arguments.datetrials is not None or arguments.dates_file is not None or arguments.seedtrials > 1 or arguments.simulate_every is not None
 	if explicit_trials:
 		print(json.dumps(experiment.report, sort_keys=True, allow_nan=False))
 		return 0 if experiment.report["complete"] else 2 if experiment.report["successful"] else 1

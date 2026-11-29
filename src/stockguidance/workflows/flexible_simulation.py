@@ -53,6 +53,8 @@ class SimulationSetup:
 	fee_per_fill: str | None = None
 	allocation_policy: str | None = None
 	hidden_layers: tuple[int, ...] | None = None
+	epochs: int | None = None
+	simulate_every: int | None = None
 
 
 def resolve_simulation(arguments: Any) -> tuple[SimulationConfiguration, SimulationOptions]:
@@ -129,5 +131,6 @@ def resolve_simulation(arguments: Any) -> tuple[SimulationConfiguration, Simulat
 	if policy is not EvaluationPolicy.FIXED:
 		# Execution assigns each trial its own directory before fitting.
 		artifacts_directory = arguments.artifacts_directory or Path("artifacts")
-	options = SimulationOptions(policy, arguments.artifact, artifact_id, ArtifactKind(arguments.artifact_kind), artifacts_directory)
+	options = SimulationOptions(policy, arguments.artifact, artifact_id, ArtifactKind(arguments.artifact_kind), artifacts_directory,
+		epochs=getattr(arguments, "epochs", None), simulate_every=getattr(arguments, "simulate_every", None))
 	return result, options

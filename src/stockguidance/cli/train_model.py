@@ -1,4 +1,5 @@
 import argparse
+from dataclasses import replace
 import json
 from pathlib import Path
 from typing import cast
@@ -15,17 +16,24 @@ def build_parser() -> argparse.ArgumentParser:
 	parser.add_argument("--preview", action="store_true", help="Resolve and validate a v2 job without fitting, loading data, or exporting")
 	parser.add_argument("--checkpoint", type=Path, help="Separate resumable training state destination")
 	parser.add_argument("--resume", type=Path, help="Explicit compatible checkpoint; epochs is the new total")
+	parser.add_argument("--epochs", type=int, help="Total training epochs; overrides the configuration")
 	return parser
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-	return build_parser().parse_args(argv)
+	parser = build_parser()
+	arguments = parser.parse_args(argv)
+	if arguments.epochs is not None and arguments.epochs < 1:
+		parser.error("--epochs must be positive")
+	return arguments
 
 
 def main(argv: list[str] | None = None) -> int:
 	arguments = parse_args(argv)
 	try:
 		job = load_job(arguments.config)
+		if arguments.epochs is not None:
+			job = replace(job, configuration=replace(job.configuration, epochs=arguments.epochs))
 	except Exception:
 		print(json.dumps({"successful": False, "failure": "invalid_training_configuration"}))
 		return 2

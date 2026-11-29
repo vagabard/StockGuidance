@@ -118,6 +118,9 @@ Run from the checkout without refreshing the editable installation:
 ```
 
 The `train_model` console command is also registered after the next installation.
+Add `--epochs 200` to override the job's total epoch count, including with
+`--resume`. To simulate periodically during continued training, use
+[`simulate --epochs 200 --simulate-every 50`](simulation.md#comparing-training-epochs).
 Exit 0 reports an actual artifact path and content identity, metrics, exclusions
 and effective resources as JSON. Exit 2 indicates invalid arguments/job
 configuration; exit 1 indicates failed data readiness, fitting, checkpointing or

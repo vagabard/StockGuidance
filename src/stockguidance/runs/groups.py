@@ -49,7 +49,9 @@ def save_group(service: RunDirectoryService, handle: RunHandle, *, finalize: boo
 	aggregate_metrics["spy_comparison"] = spy
 	report: dict[str, object] = {"schema": "stockguidance-run-group-1", "run_id": handle.run_id,
 		"operation": service.read(handle.run_id).operation.value, **aggregate_metrics, "children": rows,
-		"aggregation": "Independent completed trials; returns are not compounded. Sweep children each summarize one parameter set."}
+		"aggregation": ("Checkpoints of one continuing training run, evaluated over the same simulation period; returns are not compounded."
+			if children and all(child.manifest is not None and "checkpoint_index" in child.manifest.original_configuration for child in children)
+			else "Independent completed trials; returns are not compounded. Sweep children each summarize one parameter set.")}
 	atomic_write(handle.reports_directory / "group.json", encode_json(report))
 	service.update_sections(handle.run_id, sections={"results": {"metrics": aggregate_metrics, "reports": {"path": "reports/group.json", "schema": report["schema"]}}})
 	if finalize:

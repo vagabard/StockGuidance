@@ -89,7 +89,8 @@ def run_simulation_experiment(arguments: Any) -> SimulationTrialsResult:
 				assert base is not None
 				configuration = base if end is None else _dated_configuration(base, str(end))
 				options = SimulationOptions(EvaluationPolicy(values.model_policy), values.artifact, values.artifact_id,
-					ArtifactKind(values.artifact_kind), values.artifacts_directory)
+					ArtifactKind(values.artifact_kind), values.artifacts_directory,
+					epochs=getattr(values, "epochs", None), simulate_every=getattr(values, "simulate_every", None))
 			if dates is not None and configuration.source.calendar_id != dates["calendar_id"]:
 				raise ValueError("Sampled date calendar differs from the simulation calendar")
 			return configuration, options

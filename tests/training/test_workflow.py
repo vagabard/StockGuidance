@@ -33,7 +33,8 @@ def job(training, samples, tmp_path):
 	}
 
 
-def test_full_training_cli_reads_evidenced_history_and_returns_explicit_artifact(job, samples, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("epochs", [None, 7])
+def test_full_training_cli_reads_evidenced_history_and_returns_explicit_artifact(job, samples, tmp_path, monkeypatch, capsys, epochs):
 	config_path = tmp_path / "job.json"
 	config_path.write_text(json.dumps(job), encoding="utf-8")
 	source = SourceConfig(samples.boundary.source, tmp_path / "source", tmp_path / "fixture-secret-database.id", "fixture-private-reference")
@@ -48,8 +49,10 @@ def test_full_training_cli_reads_evidenced_history_and_returns_explicit_artifact
 
 	monkeypatch.setattr(training_job, "VerifiedCloseRepository", repository)
 	path = tmp_path / "explicit.sgmodel"
-	assert cli.main(["--config", str(config_path), "--artifact", str(path)]) == 0
+	flags = [] if epochs is None else ["--epochs", str(epochs)]
+	assert cli.main(["--config", str(config_path), "--artifact", str(path), *flags]) == 0
 	payload = json.loads(capsys.readouterr().out)
+	assert payload["completed_epochs"] == (job["training"]["epochs"] if epochs is None else epochs)
 	assert payload["successful"] and payload["artifact"]["path"] == str(path)
 	assert payload["evaluation_kind"] == "chronological_holdout"
 	assert payload["training_samples"] == 1 and payload["evaluation_samples"] == 2

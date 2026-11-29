@@ -13,8 +13,19 @@ class SimulationOptions:
 	artifact_id: str | None = None
 	artifact_kind: ArtifactKind = ArtifactKind.MODEL
 	artifacts_directory: Path | None = None
+	epochs: int | None = None
+	simulate_every: int | None = None
+	checkpoint_path: Path | None = None
+	resume_from: Path | None = None
 
 	def __post_init__(self) -> None:
+		for value in (self.epochs, self.simulate_every):
+			if value is not None and (type(value) is not int or value < 1):
+				raise ValueError("Epoch counts and simulation intervals must be positive integers")
+		if self.model_policy is EvaluationPolicy.FIXED and self.epochs is not None:
+			raise ValueError("An existing model cannot change its training epochs")
+		if any(value is not None for value in (self.simulate_every, self.checkpoint_path, self.resume_from)) and self.model_policy is not EvaluationPolicy.TRAIN_THEN_SIMULATE:
+			raise ValueError("Epoch checkpoint simulations require train_then_simulate")
 		if not isinstance(self.model_policy, EvaluationPolicy) or not isinstance(self.artifact_kind, ArtifactKind):
 			raise ValueError("Simulation requires typed model selection")
 		if self.model_policy is EvaluationPolicy.FIXED:

@@ -22,7 +22,7 @@ class SimulationTrialsResult:
 	results: tuple[SimulationResult, ...]
 
 
-def trial_configuration(configuration: SimulationConfiguration, seed_offset: int) -> SimulationConfiguration:
+def trial_configuration(configuration: SimulationConfiguration, seed_offset: int, epochs: int | None = None) -> SimulationConfiguration:
 	settings = configuration.retraining
 	if settings is None:
 		if seed_offset:
@@ -38,7 +38,7 @@ def trial_configuration(configuration: SimulationConfiguration, seed_offset: int
 		training = decode_training_configuration(
 			overrides.get("training", base.get("training", defaults)),
 			overrides.get("model", base.get("model", model)))
-	training = replace(training, seed=training.seed + seed_offset)
+	training = replace(training, seed=training.seed + seed_offset, epochs=training.epochs if epochs is None else epochs)
 	if base is not None:
 		values = asdict(training)
 		model = values.pop("model")
@@ -46,6 +46,13 @@ def trial_configuration(configuration: SimulationConfiguration, seed_offset: int
 		overrides["model"] = model
 		base["retraining"] = overrides
 	return replace(configuration, retraining=replace(settings, configuration=training), recommendation_setup=base)
+
+
+def epoch_checkpoints(total: int, interval: int) -> tuple[int, ...]:
+	"""Always evaluate the final epoch, including a partial last interval."""
+	if type(total) is not int or type(interval) is not int or min(total, interval) < 1:
+		raise ValueError("Epoch counts and simulation intervals must be positive integers")
+	return (*range(interval, total, interval), total)
 
 
 def execute_simulation_trials(
@@ -57,20 +64,34 @@ def execute_simulation_trials(
 
 	handles = [service.create(RunConfig(RunOperation.TRIAL, definition, parent.run_id), run_id=f"trial{index}")
 		for index, definition in enumerate(definitions, 1)]
-	results = []
+	results: list[SimulationResult] = []
 	save_group(service, parent)
 	for definition, handle in zip(definitions, handles, strict=True):
-		print(f"[simulation trial] {handle.run_id}: date={definition.get('date_trial')}, seed={definition.get('seed_trial')}", file=sys.stderr, flush=True)
+		print(f"[simulation trial] {handle.run_id}: date={definition.get('date_trial')}, seed={definition.get('seed_trial')}, epochs={definition.get('epochs')}", file=sys.stderr, flush=True)
 		service.start(handle.run_id)
 		try:
 			configuration, options = resolve(definition)
-			configuration = trial_configuration(configuration, int(str(definition.get("seed_offset", 0))))
+			configuration = trial_configuration(configuration, int(str(definition.get("seed_offset", 0))), options.epochs)
 			if options.artifacts_directory is not None:
 				options = replace(options, artifacts_directory=handle.artifacts_directory)
 			configuration = replace(configuration, runs_root=service.runs_root)
 			service.update_sections(handle.run_id, resolved_configuration={"start_date": str(configuration.start),
 				"end_date": str(configuration.end), "training_seed": None if configuration.retraining is None else configuration.retraining.configuration.seed,
 				"training_configuration": None if configuration.retraining is None else asdict(configuration.retraining.configuration)})
+			if options.simulate_every is not None:
+				if configuration.retraining is None or configuration.recommendation_setup is not None:
+					raise ValueError("Epoch simulations require one fixed pre-evaluation training period")
+				checkpoints = epoch_checkpoints(configuration.retraining.configuration.epochs, options.simulate_every)
+				definitions_by_epoch: tuple[dict[str, object], ...] = tuple({"epochs": epoch, "checkpoint_index": index} for index, epoch in enumerate(checkpoints, 1))
+				def resolve_epoch(item: dict[str, object]) -> tuple[SimulationConfiguration, SimulationOptions]:
+					index = int(str(item["checkpoint_index"]))
+					path = handle.directory / f"trial{index}" / "artifacts" / "training.pt"
+					previous = None if index == 1 else handle.directory / f"trial{index-1}" / "artifacts" / "training.pt"
+					return configuration, replace(options, epochs=int(str(item["epochs"])), simulate_every=None, checkpoint_path=path, resume_from=previous)
+				checkpoint_results = execute_simulation_trials(service, handle, definitions_by_epoch, resolve_epoch)
+				results.extend(checkpoint_results.results)
+				save_group(service, parent)
+				continue
 			result = _assemble_and_simulate(configuration, options)
 			ids = () if options.artifact_id is None else (options.artifact_id,)
 			persist_simulation_result(service, handle, result, artifact_ids=ids)

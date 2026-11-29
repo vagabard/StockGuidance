@@ -167,6 +167,8 @@ class PreEvaluationTraining:
 	decisions: tuple[DecisionTiming, ...]
 	configuration: TrainingConfig
 	artifact_directory: Path
+	checkpoint_path: Path | None = None
+	resume_from: Path | None = None
 
 	def __post_init__(self) -> None:
 		if not isinstance(self.decisions, tuple) or not self.decisions:
@@ -218,6 +220,8 @@ class TrainThenSimulateScores:
 				request.target,
 				self.plan.configuration,
 				path,
+				checkpoint_path=self.plan.checkpoint_path,
+				resume_from=self.plan.resume_from,
 				availability_policy=request.availability_policy,
 				data_snapshot=request.data_snapshot,
 			)

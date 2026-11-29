@@ -17,7 +17,7 @@ from stockguidance.simulation.jobs import SimulationConfiguration
 from stockguidance.simulation.options import SimulationOptions
 from stockguidance.workflows.flexible_recommendation import load_setup
 from stockguidance.workflows.flexible_simulation import SimulationSetup, resolve_simulation
-from stockguidance.workflows.simulation_trials import execute_simulation_trials
+from stockguidance.workflows.simulation_trials import epoch_checkpoints, execute_simulation_trials
 
 
 def training_range(value: str) -> str:
@@ -52,6 +52,9 @@ def run_sweep(options: SweepOptions) -> dict[str, Any]:
 	if options.seedtrials < 1 or options.datetrials is not None and options.datetrials < 1:
 		raise ValueError("Date and seed trial counts must be positive")
 	shared = options.simulation
+	for value in (shared.epochs, shared.simulate_every):
+		if value is not None and (type(value) is not int or value < 1):
+			raise ValueError("Epoch counts and simulation intervals must be positive integers")
 	if shared.model_policy != "train_then_simulate" or shared.artifact is not None:
 		raise ValueError("Independent sweeps train a fresh model for every trial")
 	setup = load_setup(shared.config, start="-1y", tickers=shared.tickers,
@@ -61,8 +64,10 @@ def run_sweep(options: SweepOptions) -> dict[str, Any]:
 	base = setup.template or {}
 	training = base.get("retraining") or {}
 	for widths in options.hidden_layers:
-		decode_training_configuration(training.get("training", base.get("training", {})),
+		effective_training = decode_training_configuration(training.get("training", base.get("training", {})),
 			{**training.get("model", base.get("model", {})), "hidden_widths": list(widths)})
+	checkpoints = () if shared.simulate_every is None else epoch_checkpoints(
+		effective_training.epochs if shared.epochs is None else shared.epochs, shared.simulate_every)
 	output = options.output_directory
 	if output is not None and output.exists():
 		raise ValueError("Sweep output directory already exists; choose a new directory")
@@ -88,7 +93,11 @@ def run_sweep(options: SweepOptions) -> dict[str, Any]:
 					for index, end in enumerate(dates["end_dates"], 1) for offset in range(options.seedtrials))
 				if options.plan_only:
 					for index, definition in enumerate(definitions, 1):
-						service.create(RunConfig(RunOperation.TRIAL, definition, child.run_id), run_id=f"trial{index}")
+						trial_handle = service.create(RunConfig(RunOperation.TRIAL, definition, child.run_id), run_id=f"trial{index}")
+						for checkpoint_index, epoch in enumerate(checkpoints, 1):
+							service.create(RunConfig(RunOperation.TRIAL, {"epochs": epoch, "checkpoint_index": checkpoint_index}, trial_handle.run_id), run_id=f"trial{checkpoint_index}")
+						if checkpoints:
+							save_group(service, trial_handle)
 					save_group(service, child)
 				else:
 					service.start(child.run_id)
@@ -103,8 +112,12 @@ def run_sweep(options: SweepOptions) -> dict[str, Any]:
 					execute_simulation_trials(service, child, definitions, resolve)
 				save_group(service, parent)
 		report = save_group(service, parent, finalize=not options.plan_only)
-		report.update(output_directory=str(parent.directory), total_trials=len(dates["end_dates"]) * options.seedtrials * len(options.training_ranges) * len(options.hidden_layers),
+		total_trials = len(dates["end_dates"]) * options.seedtrials * len(options.training_ranges) * len(options.hidden_layers)
+		report.update(output_directory=str(parent.directory), total_trials=total_trials,
 			dates_id=dates["dates_id"])
+		report["total_simulations"] = total_trials * max(1, len(checkpoints))
+		if checkpoints:
+			report["epoch_checkpoints"] = list(checkpoints)
 		return report
 	except Exception as error:
 		service.fail(parent.run_id, stage="sweep", code=type(error).__name__, message="Required sweep planning or reporting failed")

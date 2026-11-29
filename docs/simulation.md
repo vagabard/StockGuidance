@@ -1,5 +1,34 @@
 # Cash-rest portfolios and chronological simulation
 
+## Comparing training epochs
+
+Use `--epochs` to override the total training epochs, and `--simulate-every`
+to evaluate intermediate checkpoints of the same network:
+
+```powershell
+& .\.venv\Scripts\python.exe -m stockguidance.cli.simulate --config recommendation-one-year-zscore.json --start-date=-1y --end-date 2025-11-28 --simulation-period 10d --epochs 200 --simulate-every 50
+```
+
+This trains to epochs 50, 100, 150 and 200, running a separate simulation at
+each point over the same trading sessions with fresh initial capital. Training
+continues from the previous checkpoint, preserving weights, optimizer,
+learning-rate schedule and random state. Simulation outcomes do not enter
+training. If the total is not divisible by the interval, the final total is
+also evaluated (125 with interval 50 evaluates 50, 100 and 125). Omitting
+`--epochs` uses the configured total; omitting `--simulate-every` evaluates once.
+
+These options also work with `simulate_sweep`, date trials and seed trials.
+Each date/seed combination starts an independent network and continues only
+its own checkpoints. Intermediate simulations require `train_then_simulate`.
+
+Results live under `runs/<simulation>/trialN/trialM/`: each checkpoint saves
+its model, `artifacts/training.pt` resumable state, and
+`reports/simulation.json`. The enclosing date/seed trial's `reports/group.json`
+compares epochs and returns; the report viewer includes the epoch column.
+Checkpoint returns describe the same evaluation period and are not compounded.
+Sweep `--plan-only` includes the checkpoint children and reports
+`epoch_checkpoints` and `total_simulations` without fitting.
+
 Versioned-database simulations use [prepared bulk history](prepared_history.md).
 They select one complete universe across training and simulation, stream its
 values once, and reuse arrays for fitting, forecasts, and execution. Run the

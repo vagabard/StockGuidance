@@ -6,13 +6,14 @@ from pathlib import Path
 import re
 import sys
 
-from stockguidance.cli.simulate import hidden_layers, session_period
+from stockguidance.cli.simulate import epoch_arguments, hidden_layers, session_period, validate_epochs
 from stockguidance.workflows.flexible_simulation import SimulationSetup
 from stockguidance.workflows.simulation_sweep import SweepOptions, run_sweep, training_range
 
 
 def build_parser() -> argparse.ArgumentParser:
 	parser = argparse.ArgumentParser(description=__doc__)
+	epoch_arguments(parser)
 	parser.add_argument("--dates-file", type=Path, help="Save random end dates here once; an existing file is reused; default inside sweep run")
 	parser.add_argument("--training-ranges", nargs="+", type=training_range, required=True, help="Calendar lookbacks, e.g. 183d 1y 2y")
 	parser.add_argument("--hidden-layers", nargs="+", type=hidden_layers, default=[(64,64)], help="Architectures to cross with all dates and ranges, e.g. 64,64 128,128,64 128,256")
@@ -47,6 +48,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 		if values[index] in ("--date-start", "--date-end") and re.fullmatch(r"-\d+[yd]", values[index+1]):
 			values[index:index+2] = [f"{values[index]}={values[index+1]}"]
 	args = parser.parse_args(values)
+	validate_epochs(parser, args)
 	if args.datetrials is not None and args.datetrials < 1 or args.seedtrials < 1:
 		parser.error("--datetrials and --seedtrials must be positive")
 	return args
@@ -58,7 +60,8 @@ def main(argv: list[str] | None = None) -> int:
 		data_root=args.data_root, tickers=None if args.tickers is None else tuple(v for item in args.tickers for v in item.split(",") if v),
 		trim_dollar_volume_percent=args.trim_dollar_volume_percent, volume_sample_sessions=args.volume_sample_sessions,
 		minimum_transactions=args.minimum_transactions, capital=args.capital, top_k=args.top_k,
-		fee_per_fill=args.fee_per_fill, allocation_policy=args.allocation_policy, runs_root=args.runs_root)
+		fee_per_fill=args.fee_per_fill, allocation_policy=args.allocation_policy, runs_root=args.runs_root,
+		epochs=args.epochs, simulate_every=args.simulate_every)
 	try:
 		result = run_sweep(SweepOptions(args.dates_file, tuple(args.training_ranges), tuple(args.hidden_layers), shared,
 			args.date_start, args.date_end, args.datetrials, args.seed, args.calendar, args.output_directory, args.plan_only, args.seedtrials))
