@@ -13,7 +13,7 @@ from stockguidance.market_data.identity import encode_json, mapping
 from stockguidance.portfolio.policy import AllocationPolicy
 from stockguidance.reporting.simulation import simulation_payload
 from stockguidance.reporting.market_benchmarks import spy_metrics
-from stockguidance.runs.contracts import ReportState, RunConfig, RunOperation
+from stockguidance.runs.contracts import ReportState, RunConfig, RunOperation, RunStatus
 from stockguidance.runs.service import RunDirectoryService, RunHandle
 from stockguidance.runs.groups import save_group
 from stockguidance.simulation.configuration import SimulationRequest
@@ -83,32 +83,57 @@ def _sections(result: SimulationResult, report: Mapping[str, object]) -> dict[st
 
 
 def persist_simulation_result(service: RunDirectoryService, handle: RunHandle, result: SimulationResult, *, artifact_ids: tuple[str, ...] = ()) -> dict[str, object]:
-	"""Write a trial report and manifest sections before finalizing the trial."""
-	if service.read(handle.run_id).operation is not RunOperation.TRIAL:
-		raise ValueError("Simulation results must be saved in a trial run")
-	report = simulation_payload(result, schema="stockguidance-simulation-2")
-	atomic_write(handle.reports_directory / "simulation.json", encode_json(report))
-	local_ids = set()
-	for index, (_, training) in enumerate(result.training_runs):
+	"""Write replay evidence first, then atomically finalize the manifest once."""
+	stage = "read_manifest"
+	files: list[tuple[str, str]] = []
+	try:
+		current = service.read(handle.run_id)
+		if current.operation is not RunOperation.TRIAL:
+			raise ValueError("Simulation results must be saved in a trial run")
+		if current.status is not RunStatus.RUNNING:
+			raise ValueError("Simulation persistence requires a running trial")
+		stage = "build_report"
+		report = simulation_payload(result, schema="stockguidance-simulation-2")
+		stage = "write_report"
+		atomic_write(handle.reports_directory / "simulation.json", encode_json(report))
+		stage = "prepare_artifacts"
+		local_ids = set()
+		for index, (_, training) in enumerate(result.training_runs):
+			try:
+				relative = training.artifact.path.resolve().relative_to(handle.directory.resolve()).as_posix()
+			except ValueError:
+				continue
+			files.append((f"trained-model-{index}", relative))
+			local_ids.add(training.artifact.artifact_id)
+		external = tuple((f"model-{index}", identity) for index, identity in enumerate(dict.fromkeys((*artifact_ids, *(training.artifact.artifact_id for _, training in result.training_runs)))) if identity not in local_ids)
+		stage = "build_manifest_sections"
+		resolved = dict(current.resolved_configuration or {}) | simulation_settings(result.request, result.score_policy.policy.value)
+		sections = _sections(result, report)
+		stage = "commit_manifest"
+		service.finalize_simulation(current, resolved_configuration=resolved, sections=sections, files=tuple(files),
+			external_models=external, successful=result.successful, complete=result.complete)
 		try:
-			relative = training.artifact.path.resolve().relative_to(handle.directory.resolve()).as_posix()
-		except ValueError:
-			continue
-		service.register_file(handle.run_id, name=f"trained-model-{index}", relative_path=relative)
-		local_ids.add(training.artifact.artifact_id)
-	for index, artifact_id in enumerate(dict.fromkeys((*artifact_ids, *(training.artifact.artifact_id for _, training in result.training_runs)))):
-		if artifact_id not in local_ids:
-			service.register_external(handle.run_id, name=f"model-{index}", kind="artifact", sha256=artifact_id, external_reference="saved-or-run-model")
-	resolved = dict(service.read(handle.run_id).resolved_configuration or {}) | simulation_settings(result.request, result.score_policy.policy.value)
-	service.update_sections(handle.run_id, resolved_configuration=resolved, sections=_sections(result, report))
-	if result.successful:
-		if not result.complete:
-			service.complete(handle.run_id, report_state=ReportState.INCOMPLETE, incomplete_report={"reason": "simulation contains skipped orders, missing fills or stale marks", "complete": False})
-		else:
-			service.complete(handle.run_id, report_state=ReportState.COMPLETE)
-	else:
-		service.fail(handle.run_id, stage="simulation", code="required_stage_failure", message="Historical simulation produced a required-stage failure")
-	return report
+			(handle.reports_directory / "persistence-error.json").unlink(missing_ok=True)
+		except OSError:
+			pass  # The committed manifest is authoritative if old diagnostics are locked.
+		return report
+	except Exception as error:
+		# Independent of manifest writes: retain durable report/model files even
+		# when storage fails or optimistic locking rejects a concurrent update.
+		# Record stack locations, never exception bodies, source lines or locals.
+		import traceback
+		import sys
+		try:
+			atomic_write(handle.reports_directory / "persistence-error.json", encode_json({
+				"schema": "simulation-persistence-error-1", "stage": stage, "error_type": type(error).__name__,
+				"report_available": (handle.reports_directory / "simulation.json").is_file(),
+				"report_path": "reports/simulation.json", "model_files": [relative for _, relative in files],
+				"artifacts_directory": "artifacts", "checkpoints_directory": "checkpoints",
+				"manifest_path": "manifest.json", "recovery": "Inspect the existing manifest, saved report, and artifacts before retrying persistence; no files were deleted.",
+				"stack": [{"file": frame.filename, "line": frame.lineno, "function": frame.name} for frame in traceback.extract_tb(error.__traceback__)]}))
+		except Exception:
+			print(f"Could not save simulation persistence diagnostics (stage={stage}, error_type={type(error).__name__})", file=sys.stderr)
+		raise
 
 
 def _start_child(service: RunDirectoryService, operation: RunOperation, settings: Mapping[str, object], parent_run_id: str) -> RunHandle:

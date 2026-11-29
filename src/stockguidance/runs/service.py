@@ -315,6 +315,43 @@ class RunDirectoryService:
 		timestamps = replace(current.timestamps, started_at=now if status is RunStatus.RUNNING else current.timestamps.started_at, finished_at=now if status is RunStatus.COMPLETED else None, updated_at=now)
 		return self._replace(run_id, replace(current, status=status, report_state=current.report_state if report_state is None else report_state, incomplete_report=incomplete_report, timestamps=timestamps), expected=current)
 
+	def finalize_simulation(self, current: RunManifest, *, resolved_configuration: Mapping[str, object],
+		sections: Mapping[str, Mapping[str, object]], files: tuple[tuple[str, str], ...],
+		external_models: tuple[tuple[str, str], ...], successful: bool, complete: bool) -> RunManifest:
+		"""Hash artifacts and commit all simulation evidence with one locked write.
+
+		The caller must durably write the report first. The expected manifest
+		protects against concurrent updates throughout report preparation.
+		"""
+		if current.operation is not RunOperation.TRIAL or current.status is not RunStatus.RUNNING:
+			raise ValueError("Simulation finalization requires a running trial")
+		if set(sections) - _RESERVED_SECTIONS:
+			raise ValueError("Unknown or immutable manifest section")
+		references = list(current.artifacts)
+		for name, relative in files:
+			path = _relative_path(relative)
+			if path.parts[0] != "artifacts":
+				raise ValueError("Artifacts must be stored under the artifacts directory")
+			target = self._run_directory(current.run_id) / path
+			if not target.is_file():
+				raise ValueError("Artifact reference must point to an existing file")
+			references.append(ArtifactReference(name, "artifact", _file_sha256(target), relative_path=relative))
+		references.extend(ArtifactReference(name, "artifact", identity, external_reference="saved-or-run-model") for name, identity in external_models)
+		if len({reference.name for reference in references}) != len(references):
+			raise ValueError("Artifact names must be unique within a run")
+		values = {name: dict(getattr(current, name)) | dict(sections.get(name, {})) for name in _RESERVED_SECTIONS}
+		now = self._clock()
+		failure = None if successful else FailureRecord("simulation", "required_stage_failure", "Historical simulation produced a required-stage failure", now)
+		incomplete = successful and not complete
+		updated = replace(current, resolved_configuration=resolved_configuration, artifacts=tuple(references),
+			identity=values["identity"], resolution=values["resolution"], universe=values["universe"],
+			specifications=values["specifications"], provenance=values["provenance"], results=values["results"],
+			status=RunStatus.COMPLETED if successful else RunStatus.FAILED,
+			report_state=ReportState.INCOMPLETE if incomplete else ReportState.COMPLETE if successful else current.report_state,
+			failure=failure, incomplete_report={"reason": "simulation contains skipped orders, missing fills or stale marks", "complete": False} if incomplete else None,
+			timestamps=replace(current.timestamps, updated_at=now, finished_at=now))
+		return self._replace(current.run_id, updated, expected=current)
+
 	def _replace(self, run_id: str, manifest: RunManifest, *, expected: RunManifest | None = None) -> RunManifest:
 		path = self._run_directory(run_id)
 		with _ManifestLock(path):

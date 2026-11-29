@@ -316,9 +316,7 @@ class RunManifest:
 		for name, value in (("original configuration", self.original_configuration), ("identity", self.identity), ("resolution", self.resolution), ("universe", self.universe), ("specifications", self.specifications), ("provenance", self.provenance), ("results", self.results)):
 			if not isinstance(value, Mapping):
 				raise ValueError(f"Manifest {name} must be a mapping")
-			_sanitize(value)
-		if self.resolved_configuration is not None:
-			sanitize_settings(self.resolved_configuration)
+		# Normalize and validate each field once below, retaining the returned copy.
 		if not isinstance(self.artifacts, tuple) or any(not isinstance(item, ArtifactReference) for item in self.artifacts):
 			raise ValueError("Manifest artifact references must be typed")
 		if self.status is RunStatus.FAILED and self.failure is None:

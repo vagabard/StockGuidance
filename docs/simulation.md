@@ -1,5 +1,21 @@
 # Cash-rest portfolios and chronological simulation
 
+Simulation persistence writes the full replay report durably before committing
+artifact references, results, and final status in one locked, atomic manifest
+update. Manifest fields are validated and redacted once per construction.
+The saved report and manifest schemas and detailed evidence are unchanged.
+
+If persistence fails, existing reports and models are retained. A separate
+`reports/persistence-error.json` records the failed stage, error type, stack
+locations, and report/model paths without exception bodies or local variables.
+The last committed manifest remains authoritative; a failed final commit leaves
+the trial active for diagnosis or retry (the invoking workflow may mark it failed).
+Inspect the manifest and retained files before retrying. Successful persistence
+removes the diagnostic file when possible. Abrupt termination or storage failure
+can prevent writing diagnostics; the original manifest and any durable report
+and model files still provide recovery evidence. Concurrent changes are rejected
+by the existing optimistic comparison rather than overwritten.
+
 ## Comparing training epochs
 
 Use `--epochs` to override the total training epochs, and `--simulate-every`
