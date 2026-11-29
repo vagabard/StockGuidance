@@ -180,18 +180,21 @@ class RunDirectoryService:
 	def read(self, run_id: str) -> RunManifest:
 		return self._read(run_id, set())
 
-	def _read(self, run_id: str, ancestors: set[str]) -> RunManifest:
+	def _read(self, run_id: str, ancestors: set[str], *, summary_only: bool = False) -> RunManifest:
 		path = self._run_directory(run_id)
 		if run_id in ancestors:
 			raise ValueError("Saved-run parent cycle detected")
-		manifest = RunManifest.from_mapping(_safe_json_load(path / _MANIFEST_NAME))
+		fields = _safe_json_load(path / _MANIFEST_NAME)
+		if summary_only and isinstance(fields, dict) and isinstance(fields.get("results"), dict):
+			fields["results"] = {key: value for key, value in fields["results"].items() if key in ("metrics", "reports")}
+		manifest = RunManifest.from_mapping(fields)
 		if manifest.run_id != run_id:
 			raise ValueError("Manifest run ID does not match its directory")
 		expected_parent = run_id.rsplit("/", 1)[0] if "/" in run_id else None
 		if manifest.parent_run_id != expected_parent:
 			raise ValueError("Manifest parent does not match its directory")
 		if manifest.parent_run_id is not None:
-			self._read(manifest.parent_run_id, ancestors | {run_id})
+			self._read(manifest.parent_run_id, ancestors | {run_id}, summary_only=summary_only)
 		return manifest
 
 	def validate(self, run_id: str) -> RunManifest:

@@ -3,6 +3,8 @@ import json
 import sys
 from types import SimpleNamespace
 
+import pytest
+
 from stockguidance.cli import reports as cli
 from stockguidance.reporting.documents import load_report
 from stockguidance.reporting.groups import group_rows
@@ -56,3 +58,62 @@ def test_reports_gui_browses_nested_trials_with_blank_explicit_paths(simulation,
 	reports.main()
 	assert not errors and any(label.startswith("Child run of") for label in labels)
 	assert any(table and "total_equity" in table[0] for table in tables)
+
+
+def test_epoch_chart_collects_nested_checkpoints_and_omits_incomplete_results(simulation, tmp_path):
+	service = RunDirectoryService(tmp_path / "runs")
+	parent = service.create(RunConfig(RunOperation.SIMULATION, {}))
+	for trial_number in (1, 2):
+		trial = service.create(RunConfig(RunOperation.TRIAL, {}, parent.run_id), run_id=f"trial{trial_number}")
+		for index, epoch in enumerate((5, 10), 1):
+			checkpoint = service.create(RunConfig(RunOperation.TRIAL, {"epochs": epoch, "checkpoint_index": index}, trial.run_id), run_id=f"epoch-{epoch}")
+			service.start(checkpoint.run_id)
+			if trial_number == 2 and epoch == 10:
+				service.fail(checkpoint.run_id, stage="fixture", code="fixture", message="No result")
+			else:
+				persist_simulation_result(service, checkpoint, simulation.run())
+	rows = reports._epoch_rows(service, parent.run_id)
+	assert sorted(row["Epoch"] for row in rows) == [5, 5, 10]
+	assert len({row["Training run"] for row in rows}) == 2
+	assert all(row["Final value ($)"] == 1000.0 for row in rows)
+
+
+def test_epoch_chart_checkbox_adds_saved_benchmark_and_uses_only_checkpoint_ticks(monkeypatch):
+	monkeypatch.setattr(reports, "_epoch_rows", lambda *args: [
+		{"Epoch": epoch, "Training run": "trial1", "Final value ($)": value, "S&P 500 buy-and-hold ($)": 1200.0}
+		for epoch, value in ((5, 1100.0), (12, 1300.0))])
+	for checked in (False, True):
+		charts = []
+		ui = SimpleNamespace(subheader=lambda value: None, checkbox=lambda *args, **kwargs: checked,
+			vega_lite_chart=lambda chart, **kwargs: charts.append(chart), caption=lambda value: None)
+		reports._show_epoch_chart(ui, None, "parent")
+		chart = charts[0]
+		assert chart["encoding"]["x"]["axis"]["values"] == [5, 12]
+		points = chart["data"]["values"]
+		assert len(points) == (4 if checked else 2)
+		assert all(isinstance(point["Portfolio value ($)"], float) for point in points)
+		assert any("SPY" in point["Series"] for point in points) == checked
+
+
+def test_gui_snapshot_reuses_compact_manifests_and_chart_never_opens_reports(simulation, tmp_path, monkeypatch):
+	from stockguidance.runs import service as service_module
+	service = RunDirectoryService(tmp_path / "runs")
+	parent = service.create(RunConfig(RunOperation.SIMULATION, {}))
+	checkpoint = service.create(RunConfig(RunOperation.TRIAL, {"epochs": 5, "checkpoint_index": 1}, parent.run_id), run_id="epoch-5")
+	service.start(checkpoint.run_id)
+	persist_simulation_result(service, checkpoint, simulation.run())
+	reads = []
+	original = service_module._safe_json_load
+	def read(path):
+		reads.append(path)
+		return original(path)
+	monkeypatch.setattr(service_module, "_safe_json_load", read)
+	monkeypatch.setattr(reports, "inspect_saved_run", lambda *args: pytest.fail("Chart opened a report"))
+	snapshot = reports._SummaryService(str(service.runs_root))
+	manifest = snapshot.read(checkpoint.run_id)
+	assert "predictions" not in manifest.results
+	assert "predictions" in service.read(checkpoint.run_id).results
+	reads.clear()
+	assert reports._epoch_rows(snapshot, parent.run_id)[0]["Epoch"] == 5
+	assert reports._epoch_rows(snapshot, parent.run_id)[0]["Final value ($)"] == 1000.0
+	assert not reads
