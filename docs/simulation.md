@@ -241,7 +241,14 @@ plan-only request; exit 1 means a failed/incomplete sweep; exit 2 means an
 invalid planning request. Uniform sampling uses the exchange calendar rather
 than database coverage: supply prepared history for the longest training range,
 feature warmup and following simulation sessions. Missing data is reported,
-without changing the saved dates. Automatic ticker selection runs separately
+without changing the saved dates. Once a training universe is frozen, individual
+missing simulation observations remain explicit gaps: unavailable inputs skip
+decisions, missing execution prices leave orders unfilled or positions open,
+and affected reports are marked incomplete. These later gaps do not remove
+tickers from the model or prevent its initial fit. Missing whole-session
+preparation still blocks the run. Each trial prints its completion/incomplete
+status and fit count, or the failing stage and a safe error message.
+Automatic ticker selection runs separately
 for each training window, then freezes that model's universe for simulation.
 
 Use the configured interpreter after IDE environment discovery. All dates,

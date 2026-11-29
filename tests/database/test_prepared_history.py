@@ -262,8 +262,11 @@ def test_flexible_train_and_existing_model_simulations_use_database_selection(pr
 	assert all(sql.lstrip().split()[0] in {"SELECT", "START"} for sql,_ in db.statements)
 	# Missing future data cannot change the fitted model's output mapping.
 	db.sql("DELETE FROM raw_stock_data WHERE ticker_id=29 AND date_id=?", (sessions[-1].sequence,))
-	assert cli.main(["--artifact", str(artifact), "--simulation-start-date", "2024-07-08", "--simulation-period", "5d", *common]) == 1
-	assert "frozen model universe" in json.loads(capsys.readouterr().out)["message"]
+	assert cli.main(["--artifact", str(artifact), "--simulation-start-date", "2024-07-08", "--simulation-period", "5d", *common]) in (0, 2)
+	missing = json.loads(capsys.readouterr().out)
+	assert missing["successful"] and missing["features"]["ticker_ids"] == [3,17,29]
+	assert missing["execution_evidence"][-1]["issues"] == [{"ticker_id": 29, "state": "missing"}]
+	assert missing["data_preparation"]["selection"]["coverage_gaps"]["close"] == [29]
 
 
 def test_independent_sweep_fits_every_date_range_and_architecture(prepared_store, tmp_path, monkeypatch):
@@ -298,6 +301,41 @@ def test_independent_sweep_fits_every_date_range_and_architecture(prepared_store
 		assert report["start_session"] == ("2024-07-09" if trial["training_end"] == "2024-07-08" else "2024-07-10")
 	assert len(set(paths)) == 8
 	assert all(sql.lstrip().split()[0] in {"SELECT", "START"} for sql,_ in db.statements)
+
+
+def test_sweep_trains_despite_missing_later_observations_and_reports_skips(prepared_store, tmp_path, monkeypatch, capsys):
+	import json
+	from pathlib import Path
+	from stockguidance.database.table_names import load_table_names
+	from stockguidance.workflows import flexible_recommendation, flexible_simulation, simulation_runtime
+	from stockguidance.workflows.flexible_simulation import SimulationSetup
+	from stockguidance.workflows.simulation_sweep import SweepOptions, run_sweep
+	source, db, calendar, sessions, decisions, features = prepared_store
+	source.database_config.write_text(json.dumps({"host": "fixture", "database": "fixture", "user": "fixture", "password": ""}), encoding="utf-8")
+	for module in (flexible_recommendation, flexible_simulation, simulation_runtime):
+		monkeypatch.setattr(module, "source_from_database", lambda *args: (source, load_table_names()))
+		monkeypatch.setattr(module, "MySQLConnectionFactory", lambda: db)
+	config = tmp_path / "config.json"
+	config.write_text(json.dumps({"features": {"lookback_sessions": 1}, "training": {"epochs": 1, "device": "cpu"}}), encoding="utf-8")
+	# Training ends July 5. T29 has no row on the first evaluation day,
+	# July 8, and T17's July 10 liquidity is unavailable. Neither changes
+	# the training universe, and later decisions must visibly skip.
+	db.sql("DELETE FROM raw_stock_data WHERE ticker_id=29 AND date_id=?", (calendar.session(date(2024,7,8)).sequence,))
+	db.sql("UPDATE raw_stock_data SET transactions=NULL WHERE ticker_id=17 AND date_id=?", (calendar.session(date(2024,7,10)).sequence,))
+	plan = run_sweep(SweepOptions(tmp_path / "dates.json", ("3d",), hidden_layers=((2,),),
+		simulation=SimulationSetup(config=config, simulation_period=5, top_k=1, allocation_policy="staggered_halves"),
+		date_start="2024-07-05", date_end="2024-07-05", trials=1, output_directory=tmp_path / "sweep"))
+	trial = plan["trials"][0]
+	assert trial["status"] == "incomplete"
+	report = json.loads(Path(trial["report"]).read_text())
+	assert report["successful"] and not report["complete"]
+	assert len(report["training_runs"]) == 1 and len(report["equity"]) == 5
+	assert report["features"]["ticker_ids"] == [3,17,29]
+	assert any(e["kind"] == "skipped_decision" and e["session"] == "2024-07-09" for e in report["events"])
+	assert any(e["kind"] == "skipped_decision" and e["session"] == "2024-07-11" for e in report["events"])
+	assert report["execution_evidence"][0]["issues"] == [{"ticker_id":29,"state":"missing"}]
+	assert report["data_preparation"]["selection"]["universe_preserved"]
+	assert "1 fit(s)" in capsys.readouterr().err
 
 
 def test_configured_training_uses_one_load_for_training_holdout_and_predictions(prepared_store,tmp_path):

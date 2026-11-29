@@ -90,7 +90,7 @@ def test_failed_trial_is_recorded_without_resampling_or_stopping_the_matrix(simu
 		assert (tmp_path / "dates.json").exists()
 		if len(seen) == 1:
 			raise RuntimeError("secret-connection-detail")
-		return SimpleNamespace(source=SimpleNamespace(calendar_id="XNYS")), object()
+		return SimpleNamespace(source=SimpleNamespace(calendar_id="XNYS"), start=result.request.start, end=result.request.end), object()
 	monkeypatch.setattr(sweep, "resolve_simulation", resolve)
 	monkeypatch.setattr(sweep, "assemble_and_simulate", lambda *args: result)
 	options = sweep.SweepOptions(tmp_path / "dates.json", ("183d", "1y", "2y"), trials=5,

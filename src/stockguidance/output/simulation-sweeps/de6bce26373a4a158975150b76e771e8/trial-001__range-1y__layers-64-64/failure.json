@@ -1,0 +1,14 @@
+{
+  "failure": "ValueError",
+  "hidden_layers": [
+    64,
+    64
+  ],
+  "id": "trial-001__range-1y__layers-64-64",
+  "message": "Required trial preparation, training, simulation or reporting failed",
+  "status": "failed",
+  "training_end": "2024-01-05",
+  "training_range": "1y",
+  "training_start": "2023-01-05",
+  "trial": 1
+}

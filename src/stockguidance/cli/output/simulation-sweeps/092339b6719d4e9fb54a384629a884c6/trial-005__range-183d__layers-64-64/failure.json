@@ -1,0 +1,14 @@
+{
+  "failure": "ValueError",
+  "hidden_layers": [
+    64,
+    64
+  ],
+  "id": "trial-005__range-183d__layers-64-64",
+  "message": "Required trial preparation, training, simulation or reporting failed",
+  "status": "failed",
+  "training_end": "2026-07-13",
+  "training_range": "183d",
+  "training_start": "2026-01-11",
+  "trial": 5
+}

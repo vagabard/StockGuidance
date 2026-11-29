@@ -170,10 +170,14 @@ def run_sweep(options: SweepOptions) -> dict[str, Any]:
 		cell["status"] = "running"
 		save_summary(output, plan)
 		try:
+			cell["stage"] = "preparing_training_history"
 			configuration, model = resolve_simulation(trial)
 			if configuration.source.calendar_id != options.calendar_id:
 				raise ValueError("Sweep date calendar differs from the database calendar")
+			cell["stage"] = "training_and_simulation"
+			print(f"    Training and simulating {configuration.start} through {configuration.end}", file=sys.stderr, flush=True)
 			result = assemble_and_simulate(configuration, model)
+			cell["stage"] = "reporting"
 			report = simulation_payload(result, schema="stockguidance-simulation-2")
 			write_json(folder / "simulation.json", report)
 			cell.update(status="complete" if result.successful and result.complete else "incomplete" if result.successful else "failed",
@@ -182,12 +186,14 @@ def run_sweep(options: SweepOptions) -> dict[str, Any]:
 				final_equity=None if not result.valuations else str(result.valuations[-1].total_equity),
 				total_return=None if not result.valuations else str(result.valuations[-1].total_equity / result.request.initial_capital - Decimal(1)),
 				artifacts=[{"path": str(fit.artifact.path.resolve()), "artifact_id": fit.artifact.artifact_id} for _, fit in result.training_runs])
+			print(f"    {cell['status']}: {len(result.training_runs)} fit(s); final equity {cell['final_equity']}; report {cell['report']}", file=sys.stderr, flush=True)
 		except Exception as error:
 			# External exception text may contain connection details. Keep failures
 			# visible without replacing sampled dates or exposing credentials.
 			message = str(error) if isinstance(error, (PreparationRequired, RecommendationDateError)) else "Required trial preparation, training, simulation or reporting failed"
 			cell.update(status="failed", failure=type(error).__name__, message=message)
 			write_json(folder / "failure.json", cell)
+			print(f"    FAILED during {cell['stage']}: {message}", file=sys.stderr, flush=True)
 		save_summary(output, plan)
 	plan["complete"] = all(cell["status"] == "complete" for cell in cells)
 	plan["counts"] = {status: sum(cell["status"] == status for cell in cells) for status in ("complete", "incomplete", "failed")}

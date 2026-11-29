@@ -102,7 +102,8 @@ def _target_simulation(configuration: SimulationConfiguration, arguments: Simula
 	history = load_prepared_history(source, connect, calendar, all_decisions, request.features, request.target,
 		label_decisions=tuple(d for d in all_decisions if d.exit_session.session_date <= end),
 		extra_sessions=tuple(calendar.sessions(configuration.start,end)),
-		transaction_sessions=tuple(d.previous_session for d in evaluation_decisions),table_names=names,options=configuration.data_loading)
+		transaction_sessions=tuple(d.previous_session for d in evaluation_decisions),table_names=names,options=configuration.data_loading,
+		preserve_universe=True)
 	if history.features != configuration.features:
 		from stockguidance.database.prepared_history import PreparationRequired
 		raise PreparationRequired("The frozen model universe lacks required simulation history; prepare coverage for its tickers without changing the model universe")

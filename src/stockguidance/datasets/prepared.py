@@ -25,12 +25,16 @@ from stockguidance.features.construction import FeatureValues
 from stockguidance.features.history_window import WindowState
 from stockguidance.features.specification import FeatureSpecification, channel_key
 from stockguidance.market_data.availability import AvailabilityPolicy, ObservationTiming
-from stockguidance.market_data.closes import CloseObservation
+from stockguidance.market_data.closes import CloseIssue, CloseObservation, PriceState
 from stockguidance.market_data.identity import content_id
 from stockguidance.market_data.quality import QualityFlag
 from stockguidance.preprocessing import FittedPreprocessing
 from stockguidance.targets.construction import TargetValues
 from stockguidance.targets.specification import TargetKind, TargetSpecification
+
+
+class PreparedFeaturesUnavailable(ValueError):
+	"""A frozen model input is missing; simulation may skip this decision."""
 
 
 @dataclass(frozen=True)
@@ -97,7 +101,7 @@ class PreparedHistory:
 			channels.append(values)
 		result = channels[0].reshape(-1) if len(channels) == 1 else np.stack(channels, axis=-1).reshape(-1)
 		if not np.isfinite(result).all():
-			raise ValueError("Prepared feature transformation is not finite")
+			raise PreparedFeaturesUnavailable("Prepared feature transformation is not finite")
 		return result
 
 	def target_arrays(self, timing: DecisionTiming) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
@@ -130,7 +134,10 @@ class PreparedHistory:
 		end = self.position(timing.previous_session) + 1
 		sessions = self.sessions[end-self.features.lookback_sessions:end]
 		quality = QualityFlag(int(np.bitwise_or.reduce(self.quality[end-self.features.lookback_sessions:end].reshape(-1), initial=0)))
-		features = FeatureValues(self.features, sessions, tuple(self.feature_array(timing)), quality=quality)
+		try:
+			features = FeatureValues(self.features, sessions, tuple(self.feature_array(timing)), quality=quality)
+		except PreparedFeaturesUnavailable:
+			features = FeatureValues(self.features, sessions, None, quality=quality)
 		values: tuple[float | None, ...] = (None,) * len(self.features.ticker_ids)
 		state = TargetState.NOT_REQUESTED if cutoff is None else TargetState.NOT_YET_AVAILABLE
 		targets = TargetValues(values, values)
@@ -145,16 +152,26 @@ class PreparedHistory:
 
 	def read(self, query: Any) -> Any:
 		"""Compatibility boundary for execution quotes; no database reads."""
+		import math
 		from stockguidance.database.repositories.closes import CloseData
 		index: dict[int, int] = self._ticker_index
-		observations = tuple(CloseObservation(t, float(self.fields["close"][self.position(s), index[t]]), ObservationTiming(s, s.closes_at, s.closes_at), self.revision, QualityFlag(int(self.quality[self.position(s), index[t]]))) for s in query.scope.sessions for t in query.ticker_ids)
-		return CloseData(query, observations, ())
+		observations, issues = [], []
+		for session in query.scope.sessions:
+			position = self.position(session)
+			for ticker in query.ticker_ids:
+				value = float(self.fields["close"][position, index[ticker]])
+				if not math.isfinite(value) or value <= 0:
+					issues.append(CloseIssue(ticker, session, PriceState.MISSING, "No usable close in the prepared simulation history"))
+				else:
+					observations.append(CloseObservation(ticker, value, ObservationTiming(session, session.closes_at, session.closes_at), self.revision, QualityFlag(int(self.quality[position, index[ticker]]))))
+		return CloseData(query, tuple(observations), tuple(issues))
 
 	def liquidity(self, query: Any) -> Any:
+		import math
 		from stockguidance.recommendations.eligibility import LiquidityObservation
 		index: dict[int, int] = self._ticker_index
 		session = query.scope.sessions[0]
-		return tuple(LiquidityObservation(t, int(self.fields["transactions"][self.position(session), index[t]]), ObservationTiming(session, session.closes_at, session.closes_at), self.revision) for t in query.ticker_ids)
+		return tuple(LiquidityObservation(t, int(self.fields["transactions"][self.position(session), index[t]]), ObservationTiming(session, session.closes_at, session.closes_at), self.revision) for t in query.ticker_ids if math.isfinite(float(self.fields["transactions"][self.position(session), index[t]])))
 
 	def dataset(self, decisions: tuple[DecisionTiming, ...], cutoff: datetime) -> ArrayTrainingDataset:
 		return ArrayTrainingDataset(self, decisions, cutoff)

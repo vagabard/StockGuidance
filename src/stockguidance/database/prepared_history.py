@@ -82,6 +82,7 @@ def load_prepared_history(
 	transaction_sessions: tuple[TradingSession, ...] = (), table_names: TableNames | None = None,
 	batch_size: int = 1000, fetch_size: int = 8192, max_array_bytes: int | None = None,
 	options: HistoryLoadOptions | None = None,
+	preserve_universe: bool = False,
 ) -> PreparedHistory:
 	"""Select a fixed universe, then load only its required fields in one snapshot.
 
@@ -101,6 +102,8 @@ def load_prepared_history(
 		with timer.phase("date resolution"):
 			names = table_names or (load_database_configuration(source.database_config).load_table_names() if source.database_config.is_file() else load_table_names())
 			settings = selection or EndpointSelection(ticker_ids=features.ticker_ids)
+			if preserve_universe and (settings.ticker_ids != features.ticker_ids or settings.trim_percent or filters != UniverseFilters()):
+				raise ValueError("Preserving a model universe requires its exact ordered ticker IDs and no selection filters")
 			labels = decisions if label_decisions is None else label_decisions
 			transaction_sessions = tuple(sorted(set(transaction_sessions),key=lambda s:s.sequence))
 			history_length = features.required_history_sessions if isinstance(features, FeatureSpecV2) else features.lookback_sessions
@@ -197,6 +200,7 @@ def load_prepared_history(
 					raise ValueError("Endpoint coverage produced an empty ticker universe")
 				original = candidates
 				exclusions: dict[str, list[int]] = {}
+				coverage_gaps: dict[str, list[int]] = {}
 				# Each field's aggregate returns at most one row per candidate.
 				for key, (table, column, predicate, scope) in fields.items():
 					scope_ids = tuple(date_ids[str(s.session_date)] for s in scope)
@@ -222,8 +226,12 @@ def load_prepared_history(
 					for offset in range(0,len(candidates),batch_size):
 						batch = candidates[offset:offset+batch_size]
 						counts.update((int(r[0]),int(r[1])) for r in rows(f"SELECT ticker_id,COUNT(*) FROM {table} WHERE ticker_id IN ({marks(batch)}) AND date_id IN ({marks(scope_ids)}) AND {predicate} GROUP BY ticker_id", (*batch,*scope_ids), f"{key} coverage batch {offset//batch_size+1}"))
-					exclusions[key] = [t for t in candidates if counts.get(t,0)!=len(scope_ids)]
-					candidates = tuple(t for t in candidates if counts.get(t,0)==len(scope_ids))
+					missing_tickers = [t for t in candidates if counts.get(t,0)!=len(scope_ids)]
+					if preserve_universe:
+						coverage_gaps[key] = missing_tickers
+					else:
+						exclusions[key] = missing_tickers
+						candidates = tuple(t for t in candidates if counts.get(t,0)==len(scope_ids))
 					if not candidates:
 						raise ValueError(f"No eligible tickers after {key} coverage; exclusions: {exclusions}")
 			with timer.phase("optional ticker filters"):
@@ -302,11 +310,12 @@ def load_prepared_history(
 								raise ValueError("Bulk query returned a non-finite value")
 							arrays[key][i,j] = value
 							quality[i,j] |= int(QualityFlag.INTERPOLATED_SINGLE) if table==prices and int(flag)==4 else 0 if table==prices else int(flag)
-						if int(seen.sum()) != len(scope_ids)*len(batch):
+						if not preserve_universe and int(seen.sum()) != len(scope_ids)*len(batch):
 							raise ValueError("Bulk query omitted a selected session/ticker key")
 		with timer.phase("history identity"):
 			selected_features = replace(features,ticker_ids=candidates)
 			selection_result = {"schema":"prepared-universe-1", "selection_mode":"explicit_subset" if settings.tickers or settings.ticker_ids else "stable_id", "ticker_ids":list(candidates), "ticker_labels":[identities[t] for t in candidates], "candidate_count":len(original), "selected_count":len(candidates), "exclusions":exclusions, "excluded_ids":[t for t in original if t not in set(candidates)], "excluded_labels":[identities[t] for t in original if t not in set(candidates)], "coverage_required_sessions":len(sessions)}
+			selection_result.update(universe_preserved=preserve_universe, coverage_gaps=coverage_gaps)
 			history = PreparedHistory(source.identity,calendar,sessions,selected_features,target,arrays,quality,selection_result,timer.values)
 			selection_result["data_version"] = getattr(history,"revision")
 	return history
