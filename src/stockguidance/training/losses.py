@@ -54,7 +54,7 @@ def _matrix(value: Tensor, name: str) -> Tensor:
 	if not isinstance(value, torch.Tensor) or value.ndim not in (1, 2):
 		raise ValueError(f"{name} must be a one- or two-dimensional tensor")
 	result = value.unsqueeze(0) if value.ndim == 1 else value
-	if result.numel() == 0 or not torch.isfinite(result).all():
+	if result.numel() == 0 or (not torch.isfinite(result).all() if name != "Targets" else torch.isinf(result).any()):
 		raise ValueError(f"{name} must be nonempty and finite")
 	return result
 
@@ -85,13 +85,13 @@ def pairwise_components(outputs: Tensor, targets: Tensor, block_size: int) -> tu
 			right_end = min(columns, right_start + block_size)
 			target_delta = targets[:, left_start:left_end].unsqueeze(2) - targets[:, right_start:right_end].unsqueeze(1)
 			score_delta = outputs[:, left_start:left_end].unsqueeze(2) - outputs[:, right_start:right_end].unsqueeze(1)
-			valid = target_delta != 0
+			valid = torch.isfinite(target_delta) & (target_delta != 0)
 			if right_start == left_start:
 				valid = valid & torch.triu(torch.ones_like(valid, dtype=torch.bool), diagonal=1)
 			count = int(valid.sum().item())
 			if count == 0:
 				continue
-			margin = torch.sign(target_delta) * score_delta
+			margin = torch.sign(torch.nan_to_num(target_delta)) * score_delta
 			loss_sum = loss_sum + torch.nn.functional.softplus(-margin).masked_select(valid).sum()
 			pair_count += count
 			ordered_pair_count += int(((score_delta * target_delta) > 0).masked_select(valid).sum().item())
@@ -132,19 +132,23 @@ def loss_batch(outputs: Tensor, targets: Tensor, specification: LossSpec) -> Bat
 	targets = _matrix(targets, "Targets")
 	if outputs.shape != targets.shape:
 		raise ValueError("Outputs and targets must have matching shapes")
-	absolute = torch.abs(outputs.double() - targets.double())
-	squared = (outputs.double() - targets.double()) ** 2
-	value_count = outputs.numel()
+	valid = torch.isfinite(targets)
+	difference = outputs.masked_select(valid) - targets.masked_select(valid)
+	absolute = difference.double().abs()
+	squared = difference.double().pow(2)
+	value_count = int(valid.sum().item())
+	if value_count == 0:
+		return BatchLoss(outputs.sum() * 0, 0, 0, 0, 0, 0, 0, 0)
 	absolute_error = float(absolute.sum().detach())
 	squared_error = float(squared.sum().detach())
 	# Pairwise work is quadratic in the ticker count. Only the ranking
 	# objective needs it; reuse its counts for reporting in that branch.
 	pair_count = ordered_pair_count = 0
 	if specification.objective is LossObjective.MAE:
-		loss = torch.nn.functional.l1_loss(outputs, targets)
+		loss = difference.abs().mean()
 		objective_numerator, objective_denominator = absolute.sum().item(), value_count
 	elif specification.objective is LossObjective.RMSE:
-		loss = _safe_rmse((outputs - targets).pow(2).sum(), value_count)
+		loss = _safe_rmse(difference.pow(2).sum(), value_count)
 		objective_numerator, objective_denominator = squared_error, value_count
 	else:
 		loss_sum, pair_count, ordered_pair_count = pairwise_components(outputs, targets, specification.pair_block_size or 128)

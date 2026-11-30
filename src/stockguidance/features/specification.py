@@ -18,6 +18,7 @@ class SignalMode(StrEnum):
 
 class MissingHistoryPolicy(StrEnum):
 	UNAVAILABLE = "unavailable"
+	ZERO_FILL = "zero_fill"
 
 
 class CloseFeature(StrEnum):
@@ -37,6 +38,7 @@ class FeatureChannel(StrEnum):
 	RELATIVE_CLOSE = "relative_close"
 	LOG_CLOSE = "log_close"
 	RAW_VOLUME = "raw_volume"
+	PRESENT = "present"
 	ENTRY_OPEN_RETURN = "entry_open_return"
 
 
@@ -150,7 +152,8 @@ def _coerce_channel(value: object) -> FeatureChannelValue:
 class FeatureSpec:
 	"""Closing history, optionally supplemented by an observed entry opening.
 
-	Ticker order is exact. Missing lookback is unavailable, never zero-filled.
+	Ticker order is exact. Missing lookback is unavailable by default;
+	zero_fill explicitly permits missing ticker/session inputs.
 	Layout is oldest session first, then ticker, then feature, in C order.
 	Transformations are stateless and use only that history and a timely opening.
 	"""
@@ -311,7 +314,7 @@ class FeatureSpecV2:
 
 	@property
 	def external_channels(self) -> tuple[FeatureChannelValue, ...]:
-		return tuple(channel for channel in self.feature_order if channel not in (FeatureChannel.RELATIVE_CLOSE, FeatureChannel.LOG_CLOSE, FeatureChannel.ENTRY_OPEN_RETURN))
+		return tuple(channel for channel in self.feature_order if channel not in (FeatureChannel.RELATIVE_CLOSE, FeatureChannel.LOG_CLOSE, FeatureChannel.ENTRY_OPEN_RETURN, FeatureChannel.PRESENT))
 
 	@property
 	def required_close_sessions(self) -> int:

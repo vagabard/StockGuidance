@@ -20,7 +20,7 @@ def checked_predictions(model: nn.Module, inputs: Tensor, targets: Tensor) -> Te
 	import torch
 
 	outputs = model(inputs)
-	if not isinstance(outputs, torch.Tensor) or outputs.shape != targets.shape or not torch.isfinite(inputs).all() or not torch.isfinite(targets).all() or not torch.isfinite(outputs).all():
+	if not isinstance(outputs, torch.Tensor) or outputs.shape != targets.shape or not torch.isfinite(inputs).all() or torch.isinf(targets).any() or not torch.isfinite(outputs).all():
 		raise ValueError("Model batches require matching finite inputs, outputs and targets")
 	return outputs
 
@@ -67,6 +67,8 @@ def fit_epoch_metrics(model: nn.Module, loader: Iterable[tuple[Tensor, Tensor]],
 				loss = batch.loss
 				if not torch.isfinite(loss):
 					raise ValueError("Training produced non-finite loss")
+		if batch.objective_denominator == 0:
+			continue
 		with timer.phase("backward"):
 			torch.autograd.backward(tensors=(scaler.scale(loss),))
 		with timer.phase("gradient_checks"):

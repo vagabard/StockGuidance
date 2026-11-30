@@ -556,3 +556,41 @@ def test_updater_uses_largest_registered_window_for_its_context(prepared_store,m
 	with pytest.raises(RuntimeError,match="context checked"):
 		module.run_simplified_update(source,db,calendar,(sessions[-1],),provider=None,clock=object())
 	assert all(sql.lstrip().split()[0] in {"SELECT","START"} for sql,_ in db.statements)
+
+
+def test_sparse_history_union_presence_and_missing_targets(prepared_store):
+	from stockguidance.config.history import HistoryLoadOptions
+	from stockguidance.features.specification import MissingHistoryPolicy
+	from stockguidance.training.configuration import LossSpec, LossObjective
+	from stockguidance.training.losses import loss_batch
+	from stockguidance.training.service import train_model
+	from stockguidance.training.configuration import TrainingConfig, DeviceChoice
+	import torch
+	source, db, calendar, sessions, decisions, features = prepared_store
+	# T29 appears only in the middle, so endpoint selection would exclude it.
+	db.sql("DELETE FROM raw_stock_data WHERE ticker_id=29 AND date_id<>?", (sessions[3].sequence,))
+	# A whole day is absent, with its calendar position retained.
+	db.sql("DELETE FROM raw_stock_data WHERE date_id=?", (sessions[4].sequence,))
+	db.sql("DELETE FROM transaction_dates WHERE id=?", (sessions[4].sequence,))
+	features = FeatureSpecV2(features.ticker_ids, 2, ("relative_close", "present"), missing_history=MissingHistoryPolicy.ZERO_FILL, adjustment=features.adjustment)
+	h = load_prepared_history(source, db, calendar, decisions, features, TargetSpec(), options=HistoryLoadOptions(all_tickers=True))
+	assert h.features.ticker_ids == (3,17,29)
+	x = h.feature_array(decisions[2]).reshape(2,3,2)
+	assert (x[1] == 0).all()
+	assert (x[0,:,1] == 1).all()
+	assert np.isnan(h.target_arrays(decisions[0])[1]).all()
+	dataset = h.dataset(decisions, sessions[-1].closes_at)
+	assert len(dataset.eligible) == 1
+	assert len(dataset.excluded) == 2
+	fitted = fit_training_preprocessing(dataset, PreprocessingSpec("standard", "standard"))
+	x,y = dataset.with_preprocessing(fitted).case_arrays(0)
+	assert np.isfinite(x).all() and np.isnan(y[2])
+	assert (x.reshape(2,3,2)[1] == 0).all()
+	for objective in LossObjective:
+		outputs = torch.tensor([[.3,.1,.9]], requires_grad=True)
+		batch = loss_batch(outputs, torch.tensor([[.2,.4,float("nan")]]), LossSpec(objective=objective, version="loss-v2"))
+		batch.loss.backward()
+		assert batch.value_count == 2
+		assert outputs.grad[0,2] == 0
+	result = train_model(dataset.with_preprocessing(fitted), TrainingConfig(epochs=1, device=DeviceChoice.CPU), source.data_root / "sparse.sgmodel")
+	assert result.artifact is not None

@@ -77,7 +77,7 @@ def _plan(dataset: TrainingCases) -> _Plan:
 		raise ValueError("Resident batches require eligible training cases")
 	features = dataset.eligible[0].features.specification
 	materialized = _Plan(dataset,"materialized_cases",features.input_size,len(features.ticker_ids))
-	if not isinstance(dataset,ArrayTrainingDataset):
+	if not isinstance(dataset,ArrayTrainingDataset) or features.missing_history.value == "zero_fill":
 		return materialized
 	if dataset.preprocessing is not None:
 		transform = dataset.preprocessing.input
@@ -165,7 +165,7 @@ def _build_resident_sources(plans: tuple[_Plan,...], config: TrainingConfig, dev
 				else:
 					x,y = _case_arrays(dataset,index)
 					x_block[row],y_block[row] = x,y
-			if not np.isfinite(y_block).all() or (x_block is not None and not np.isfinite(x_block).all()):
+			if np.isinf(y_block).any() or (x_block is not None and not np.isfinite(x_block).all()):
 				raise ValueError("Resident training inputs and targets must be finite float32 values")
 			if x_block is not None:
 				inputs[offset:end].copy_(torch.from_numpy(x_block))

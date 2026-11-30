@@ -29,3 +29,31 @@ rebuilding. The completed Stage 10 workflow also supports the distinct
 [entry-opening signal and paired chronological comparison](docs/entry_open.md),
 without changing close-to-close fills. Java remains an opt-in read-only
 validator; Python is the semantic and operational default.
+
+Sparse training data can be enabled with `features.missing_history: "zero_fill"`.
+Add `"present"` to `features.channels` to include a binary input for each ticker
+at each history timestep. Absent ticker rows have zero inputs, including the
+presence channel. The network input size follows the configured channels.
+With a presence channel, normalization preserves the binary flag and absent rows.
+Relative-close inputs use the first available close in the lookback as their anchor.
+
+Set `data_loading.all_tickers: true` to select every ticker with a usable close
+anywhere in the requested decision-date range, including tickers absent at either
+endpoint. This requires `missing_history: "zero_fill"`. Explicit ticker selections
+and optional liquidity filters still apply. The default remains complete coverage.
+Missing calendar days retain their positions; returns require both adjacent
+session closes. Missing outputs contribute no loss, gradient, metric count, or
+ranking pair. Dates with no usable targets are excluded from fitting.
+
+For example, merge these options into a training configuration:
+
+```json
+{
+  "features": {
+    "lookback_sessions": 20,
+    "channels": ["relative_close", "present"],
+    "missing_history": "zero_fill"
+  },
+  "data_loading": {"all_tickers": true}
+}
+```

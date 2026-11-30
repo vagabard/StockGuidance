@@ -246,3 +246,23 @@ def test_simulation_session_keeps_gpu_model_optimizer_and_batches(history, tmp_p
 	for name, value in load_artifact(full.artifact).model.state_dict().items():
 		assert torch.equal(value, model.state_dict()[name].cpu())
 	assert not (tmp_path / "unused").exists()
+
+
+@pytest.mark.parametrize("kind", [TargetKind.RETURN_ZSCORE_CROSS_SECTIONAL, TargetKind.RETURN_ZSCORE_PER_TICKER])
+def test_sparse_transformed_targets_never_unmask_missing_closes(history, kind):
+	from stockguidance.features.specification import MissingHistoryPolicy
+	from stockguidance.training.losses import loss_batch
+	from stockguidance.training.configuration import LossSpec
+	fields = {k:v.copy() for k,v in history.fields.items()}
+	fields["close"][27,1:] = np.nan
+	h = replace(history, fields=fields, features=replace(history.features, missing_history=MissingHistoryPolicy.ZERO_FILL), target=TargetSpecV2(kind=kind, rolling_window_sessions=20 if kind is TargetKind.RETURN_ZSCORE_PER_TICKER else None))
+	dataset = cases(h, range(26,27))
+	y = h.target_arrays(dataset.decisions[0])[1]
+	assert np.isnan(y[1:]).all()
+	assert np.isfinite(y[0])
+	source = resident(dataset)
+	outputs = torch.zeros_like(source.targets, requires_grad=True)
+	batch = loss_batch(outputs, source.targets, LossSpec())
+	batch.loss.backward()
+	assert batch.value_count == 1
+	assert (outputs.grad[:,1:] == 0).all()

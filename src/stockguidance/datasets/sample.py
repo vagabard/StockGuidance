@@ -67,6 +67,8 @@ class Sample:
 
 	@property
 	def training_eligible(self) -> bool:
+		if self.features.specification.missing_history.value == "zero_fill":
+			return self.features.values is not None and self.label_cutoff is not None and self.timing.exit_session.closes_at <= self.label_cutoff and any(v is not None for v in self.targets.transformed)
 		return self.features.values is not None and self.target_state is TargetState.READY
 
 	@property

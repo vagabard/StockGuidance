@@ -51,7 +51,7 @@ def build_sample(
 	query_as_of = availability_policy.query_as_of(cutoff, data_snapshot)
 	window = plan_feature_history(calendar, boundary, specification, timing, publication)
 	sessions: set[TradingSession] = set()
-	if window.state is WindowState.EXPECTED_AVAILABLE and (not isinstance(specification, FeatureSpecV2) or specification.close_channels or specification.requires_entry_open):
+	if window.state is WindowState.EXPECTED_AVAILABLE and (not isinstance(specification, FeatureSpecV2) or specification.close_channels or specification.requires_entry_open or FeatureChannel.PRESENT in specification.feature_order or specification.missing_history.value == "zero_fill"):
 		sessions.update(window.dependency_sessions if isinstance(specification, FeatureSpecV2) else window.sessions)
 	target_state = TargetState.NOT_REQUESTED
 	if label_cutoff is not None:
@@ -107,7 +107,7 @@ def build_sample(
 	values = (None,) * len(specification.ticker_ids)
 	targets = TargetValues(values, values)
 	if target_state is TargetState.READY and data is not None:
-		targets = construct_targets(target, specification.ticker_ids, timing.entry_session, timing.exit_session, data)
+		targets = construct_targets(target, specification.ticker_ids, timing.entry_session, timing.exit_session, data, allow_missing=specification.missing_history.value == "zero_fill")
 		if not targets.ready:
 			if any(issue.state is PriceState.NOT_YET_AVAILABLE for issue in targets.issues):
 				target_state = TargetState.NOT_YET_AVAILABLE

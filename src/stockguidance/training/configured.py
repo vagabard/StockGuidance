@@ -82,6 +82,7 @@ class ConfiguredTrainingJob:
 	coverage: SourceCoverageSnapshot | None = None
 	runs_root: Path | None = None
 	data_loading: HistoryLoadOptions = HistoryLoadOptions()
+	missing_history: MissingHistoryPolicy = MissingHistoryPolicy.UNAVAILABLE
 
 	def __post_init__(self) -> None:
 		if not isinstance(self.source, SourceConfig) or not isinstance(self.date_plan, DatePlanSpec):
@@ -102,12 +103,12 @@ class ConfiguredTrainingJob:
 		return "training-job-v2"
 
 	def feature_spec(self, ticker_ids: tuple[int, ...]) -> FeatureSpecV2:
-		return FeatureSpecV2(ticker_ids, self.lookback_sessions, self.channels, SignalMode.PREVIOUS_CLOSE, self.source.identity.interval, MissingHistoryPolicy.UNAVAILABLE, self.source.identity.adjustment)
+		return FeatureSpecV2(ticker_ids, self.lookback_sessions, self.channels, SignalMode.PREVIOUS_CLOSE, self.source.identity.interval, self.missing_history, self.source.identity.adjustment)
 
 	def to_mapping(self) -> dict[str, object]:
 		return {
 			"contract_version": self.contract_version,
-			"data_loading": {"ticker_batch_size":self.data_loading.ticker_batch_size,"fetch_rows":self.data_loading.fetch_rows,"max_array_bytes":self.data_loading.max_array_bytes},
+			"data_loading": {"ticker_batch_size":self.data_loading.ticker_batch_size,"fetch_rows":self.data_loading.fetch_rows,"max_array_bytes":self.data_loading.max_array_bytes,"all_tickers":self.data_loading.all_tickers},
 			"source": {
 				"provider": self.source.identity.provider, "endpoint": self.source.identity.endpoint,
 				"market": self.source.identity.market, "universe": self.source.identity.universe,
@@ -117,7 +118,7 @@ class ConfiguredTrainingJob:
 			"date_range": self.date_plan.training.to_mapping(),
 			"evaluation_range": None if self.date_plan.evaluation is None else self.date_plan.evaluation.to_mapping(),
 			"dependencies": self.date_plan.dependencies.to_mapping(),
-			"features": {"lookback_sessions": self.lookback_sessions, "channels": [str(value) for value in self.channels], "signal_mode": SignalMode.PREVIOUS_CLOSE.value},
+			"features": {"lookback_sessions": self.lookback_sessions, "channels": [str(value) for value in self.channels], "missing_history":self.missing_history.value, "signal_mode": SignalMode.PREVIOUS_CLOSE.value},
 			"target": self.target.to_mapping(), "preprocessing": self.preprocessing.to_mapping(),
 			"model": self.configuration.model.to_mapping(), "loss": self.configuration.loss.to_mapping(),
 			"membership": {"filters": self.filters.to_mapping(), "ordered_ticker_ids": self.ordered_ticker_ids},
@@ -170,7 +171,7 @@ def load_configured_job(path: Path) -> ConfiguredTrainingJob:
 	identity = decode_source(mapping(fields["source"]))
 	source = SourceConfig(identity, Path(text_field(fields, "data_root")), Path(text_field(fields, "database_config")))
 	feature_fields = mapping(fields["features"])
-	if set(feature_fields) - {"lookback_sessions", "channels", "signal_mode"} or "lookback_sessions" not in feature_fields or "channels" not in feature_fields:
+	if set(feature_fields) - {"lookback_sessions", "channels", "signal_mode", "missing_history"} or "lookback_sessions" not in feature_fields or "channels" not in feature_fields:
 		raise ValueError("Configured features require lookback_sessions and channels")
 	lookback = feature_fields["lookback_sessions"]
 	channels = feature_fields["channels"]
@@ -229,7 +230,7 @@ def load_configured_job(path: Path) -> ConfiguredTrainingJob:
 	calendar_end = None if calendar_fields.get("end") is None else date.fromisoformat(str(calendar_fields["end"]))
 	coverage = None if fields.get("coverage") is None else coverage_snapshot_from_mapping(identity, str(calendar_fields.get("name", source.calendar_id)), mapping(fields["coverage"]))
 	snapshot = None if fields.get("data_snapshot") is None else datetime.fromisoformat(text_field(fields, "data_snapshot"))
-	return ConfiguredTrainingJob(source, DatePlanSpec(range_value, evaluation, dependencies), lookback, tuple(channels), configuration, publication, lead, target, preprocessing, filters, ordered_ids, AvailabilityPolicy(str(fields.get("availability_policy", AvailabilityPolicy.STRICT.value))), snapshot, calendar_start, calendar_end, coverage, None if fields.get("runs_root") is None else Path(text_field(fields, "runs_root")), HistoryLoadOptions.decode(fields.get("data_loading")))
+	return ConfiguredTrainingJob(source, DatePlanSpec(range_value, evaluation, dependencies), lookback, tuple(channels), configuration, publication, lead, target, preprocessing, filters, ordered_ids, AvailabilityPolicy(str(fields.get("availability_policy", AvailabilityPolicy.STRICT.value))), snapshot, calendar_start, calendar_end, coverage, None if fields.get("runs_root") is None else Path(text_field(fields, "runs_root")), HistoryLoadOptions.decode(fields.get("data_loading")), MissingHistoryPolicy(str(feature_fields.get("missing_history", "unavailable"))))
 
 
 class PreparationService(Protocol):

@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import platform
 import subprocess
@@ -210,7 +211,11 @@ class RunDirectoryService:
 	def list_runs(self, *, include_invalid: bool = True) -> tuple[RunSummary, ...]:
 		if not self.runs_root.exists():
 			return ()
-		paths = {path.parent for path in self.runs_root.rglob(_MANIFEST_NAME)}
+		paths = set()
+		for directory, folders, files in os.walk(self.runs_root):
+			folders[:] = [name for name in folders if name not in ("artifacts", "reports", "checkpoints")]
+			if _MANIFEST_NAME in files:
+				paths.add(Path(directory))
 		paths.update(candidate for candidate in self.runs_root.iterdir() if candidate.is_dir())
 		return self._summaries(paths, include_invalid=include_invalid)
 

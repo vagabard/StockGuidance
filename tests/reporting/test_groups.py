@@ -53,7 +53,8 @@ def test_reports_gui_browses_nested_trials_with_blank_explicit_paths(simulation,
 		return trial.run_id if label.startswith("Child run of") else options[0]
 	ui = SimpleNamespace(set_page_config=lambda **kw: None, title=lambda value: None,
 		text_input=lambda label, default: str(service.runs_root), selectbox=selectbox,
-		text_area=lambda label: "", write=lambda value: None, dataframe=tables.append, error=errors.append)
+		text_area=lambda label: "", write=lambda value: None, dataframe=tables.append, error=errors.append,
+		checkbox=lambda *args, **kwargs: True)
 	monkeypatch.setitem(sys.modules, "streamlit", ui)
 	reports.main()
 	assert not errors and any(label.startswith("Child run of") for label in labels)
@@ -91,13 +92,13 @@ def test_epoch_chart_checkbox_adds_saved_benchmark_and_uses_only_checkpoint_tick
 		assert chart["layer"][0]["encoding"]["x"]["axis"]["values"] == [5, 12]
 		scale = chart["encoding"]["y"]["scale"]
 		low, high = scale["domain"]
-		assert (low + high) / 2 == 1000.0
-		assert low < 1000 < 1300 < high
+		assert (low + high) / 2 == (1.0 if checked else 1000.0)
+		assert low < (1.0 if checked else 1000.0) < high
 		assert scale["zero"] is False and scale["nice"] is False
 		points = chart["data"]["values"]
-		assert len(points) == (4 if checked else 2)
-		assert all(isinstance(point["Portfolio value ($)"], float) for point in points)
-		assert any("SPY" in point["Series"] for point in points) == checked
+		assert len(points) == 2
+		assert all(isinstance(point["Relative to S&P 500" if checked else "Portfolio value ($)"], float) for point in points)
+		assert not any("SPY" in point["Series"] for point in points)
 
 
 def test_gui_snapshot_reuses_compact_manifests_and_chart_never_opens_reports(simulation, tmp_path, monkeypatch):
@@ -133,20 +134,26 @@ def test_epoch_summary_uses_parameter_labels_mean_and_sample_deviation():
 					"Epoch": epoch, "Training run": f"{group}/trial{index}", "Final value ($)": value,
 					"Benchmark scenario": f"date{index}", "S&P 500 buy-and-hold ($)": 995.0 + index * 10})
 	points = reports._epoch_summary(rows, True)
-	assert len(points) == 6  # Two parameter combinations plus one shared benchmark, at two epochs.
-	strategies = [point for point in points if "SPY" not in point["Series"]]
-	assert {point["Series"] for point in strategies} == {"Training: 183d", "Training: 2y"}
-	assert all(point["Trials"] == 2 for point in strategies)
-	first = next(point for point in strategies if point["Series"] == "Training: 183d")
-	assert first["Portfolio value ($)"] == 1000
-	assert first["Lower"] == pytest.approx(1000 - 200 ** .5)
-	assert first["Upper"] == pytest.approx(1000 + 200 ** .5)
-	spy = [point for point in points if "SPY" in point["Series"]]
-	assert len(spy) == 2 and all(point["Trials"] == 2 for point in spy)
-	assert all(point["Portfolio value ($)"] == 1000 for point in spy)
-	with_duplicate = reports._epoch_summary([*rows, dict(rows[0])], True)
-	assert all(point["Portfolio value ($)"] == 1000 for point in with_duplicate if "SPY" in point["Series"])
+	assert len(points) == 4
+	assert {point["Series"] for point in points} == {"Training: 183d", "Training: 2y"}
+	assert all(point["Trials"] == 2 for point in points)
+	first = next(point for point in points if point["Series"] == "Training: 183d")
+	values = [990 / 995, 1010 / 1005]
+	from statistics import mean, stdev
+	assert first["Portfolio value ($)"] == pytest.approx(mean(values))
+	assert first["Lower"] == pytest.approx(mean(values) - stdev(values))
+	assert first["Upper"] == pytest.approx(mean(values) + stdev(values))
 	assert len(reports._epoch_summary(rows, False)) == 4
+
+
+def test_relative_summary_excludes_missing_and_zero_benchmarks():
+	rows = [{"Epoch": 5, "Final value ($)": 1200, "S&P 500 buy-and-hold ($)": benchmark}
+		for benchmark in (None, 0, 1000)]
+	points = reports._epoch_summary(rows, True)
+	assert len(points) == 1
+	assert points[0]["Trials"] == 1
+	assert points[0]["Lower"] == points[0]["Upper"] == 1.2
+
 
 
 def test_epoch_summary_single_trial_has_zero_spread_and_layer_labels():
@@ -156,3 +163,24 @@ def test_epoch_summary_single_trial_has_zero_spread_and_layer_labels():
 	assert "opaque" not in points[0]["Series"]
 	assert points[0]["Lower"] == points[0]["Upper"] == 1015
 	assert points[0]["Trials"] == 1
+
+
+def test_overview_inspection_never_opens_report(simulation, tmp_path, monkeypatch):
+	service = RunDirectoryService(tmp_path / "runs")
+	parent = service.create(RunConfig(RunOperation.SIMULATION, {}))
+	run = service.create(RunConfig(RunOperation.TRIAL, {}, parent.run_id), run_id="trial1")
+	service.start(run.run_id)
+	persist_simulation_result(service, run, simulation.run())
+	monkeypatch.setattr(reports, "inspect_saved_run", lambda *args: pytest.fail("Overview opened report"))
+	snapshot = reports._SummaryService(str(service.runs_root))
+	assert reports._inspect(snapshot, run.run_id).report is None
+	assert reports._inspect(snapshot, run.run_id).manifest.run_id == run.run_id
+
+
+def test_run_listing_skips_artifact_directories(tmp_path):
+	service = RunDirectoryService(tmp_path / "runs")
+	parent = service.create(RunConfig(RunOperation.SIMULATION, {}))
+	artifact = service.handle(parent.run_id).directory / "artifacts" / "nested"
+	artifact.mkdir(parents=True)
+	(artifact / "manifest.json").write_text("invalid")
+	assert [item.run_id for item in service.list_runs()] == [parent.run_id]

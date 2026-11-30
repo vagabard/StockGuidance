@@ -125,3 +125,21 @@ def test_cache_identity_includes_explicit_semantics_and_revision(samples, change
 	else:
 		second = replace(first, data_revision="corrected-snapshot-revision")
 	assert first.cache_key != second.cache_key
+
+
+@pytest.mark.parametrize("presence", [False, True])
+def test_sparse_samples_keep_available_inputs_and_mask_missing_labels(samples, presence):
+	from stockguidance.features.specification import FeatureSpecV2, MissingHistoryPolicy
+	from stockguidance.preprocessing import PreprocessingSpec, fit_training_preprocessing
+	channels = ("relative_close", "present") if presence else ("relative_close",)
+	spec = FeatureSpecV2((17,3), 3, channels, missing_history=MissingHistoryPolicy.ZERO_FILL)
+	samples.repository.missing.add((samples.decision(5).exit_session, 3))
+	samples.repository.missing.add((samples.decision(5).previous_session, 3))
+	training = build_training_dataset((samples.decision(5),), samples.decision(9).decision_cutoff, spec, samples.target, samples.boundary, samples.calendar, samples.publication, samples.repository)
+	assert len(training.eligible) == 1
+	x,y = training_arrays(training)
+	assert np.isnan(y[0,1])
+	assert (x.reshape(3,2,len(channels))[-1,1] == 0).all()
+	fitted = fit_training_preprocessing(training, PreprocessingSpec("standard", "standard"))
+	x,y = training_arrays(training.with_preprocessing(fitted))
+	assert np.isfinite(x).all() and np.isnan(y[0,1])

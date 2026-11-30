@@ -10,7 +10,7 @@ from stockguidance.calendar.sessions import TradingSession
 from stockguidance.database.repositories.closes import CloseData
 from stockguidance.features.specification import CloseFeature, FeatureSpec
 from stockguidance.features.channels import FeatureChannelData, FeatureReadinessState, FeatureValueState
-from stockguidance.features.specification import FeatureChannel, FeatureChannelValue, FeatureSpecV2, FeatureSpecification, PriceZScore, PriceDeltaZScore, VolumeZScore, channel_key
+from stockguidance.features.specification import MissingHistoryPolicy, FeatureChannel, FeatureChannelValue, FeatureSpecV2, FeatureSpecification, PriceZScore, PriceDeltaZScore, VolumeZScore, channel_key
 from stockguidance.market_data.availability import AvailabilityPolicy
 from stockguidance.market_data.closes import CloseIssue, PriceState
 from stockguidance.market_data.openings import OpeningData
@@ -71,6 +71,10 @@ class FeatureIssue:
 
 
 def construct_features(specification: FeatureSpec, timing: DecisionTiming, sessions: tuple[TradingSession, ...], data: CloseData, openings: OpeningData | None = None, availability_policy: AvailabilityPolicy = AvailabilityPolicy.STRICT, publication: DailyPublicationPolicy | None = None) -> FeatureValues:
+	if specification.missing_history is MissingHistoryPolicy.ZERO_FILL:
+		from dataclasses import replace
+		configured = FeatureSpecV2(specification.ticker_ids, specification.lookback_sessions, specification.feature_order, specification.signal_mode, specification.interval, specification.missing_history, specification.adjustment)
+		return replace(construct_configured_features(configured, timing, sessions, data, openings=openings, availability_policy=availability_policy, publication=publication), specification=specification)
 	availability_policy.validate_features(specification)
 	if len(sessions) != specification.lookback_sessions or tuple(session.sequence for session in sessions) != tuple(range(timing.entry_session.sequence - specification.lookback_sessions, timing.entry_session.sequence)):
 		raise ValueError("Feature history must be the exact prior-session window")
@@ -132,8 +136,8 @@ def construct_configured_features(
 	"""Construct v2 channels in the exact shared sample layout.
 
 	Stored channels are supplied by ``FeatureChannelData``.  This function does
-	not calculate, repair, or zero-fill a materialization; unready rows become
-	typed issues and make the complete vector unavailable.
+	not calculate or repair a materialization. By default unready rows make
+	the vector unavailable; zero_fill replaces missing ticker/session rows.
 	"""
 
 	if not isinstance(specification, FeatureSpecV2):
@@ -155,7 +159,8 @@ def construct_configured_features(
 	by_key = {} if data is None else {(item.timing.session, item.ticker_id): item for item in data.observations}
 	close_issues = [] if data is None else [issue for issue in data.issues if issue.session in sessions]
 	opening_prices = {} if openings is None else {item.ticker_id: item.price for item in openings.observations}
-	issues: list[CloseIssue | FeatureIssue] = list(close_issues)
+	sparse = specification.missing_history is MissingHistoryPolicy.ZERO_FILL
+	issues: list[CloseIssue | FeatureIssue] = [] if sparse else list(close_issues)
 	values: list[float] = []
 	quality_items: list[Qualified] = []
 	if data is not None:
@@ -167,7 +172,12 @@ def construct_configured_features(
 	channel_readiness = {} if channel_data is None else {(channel_key(row.channel), row.session): row for row in channel_data.readiness}
 	for session in sessions:
 		for ticker_id in specification.ticker_ids:
+			row_start, issue_start = len(values), len(issues)
 			for channel in specification.feature_order:
+				if channel is FeatureChannel.PRESENT:
+					observation = by_key.get((session, ticker_id))
+					values.append(float(observation is not None and availability_policy.observation_available_at(observation.timing, timing.decision_cutoff, publication)))
+					continue
 				if channel is FeatureChannel.RELATIVE_CLOSE or channel is FeatureChannel.LOG_CLOSE:
 					close_observation = by_key.get((session, ticker_id))
 					if close_observation is None:
@@ -176,7 +186,8 @@ def construct_configured_features(
 						issues.append(CloseIssue(ticker_id, session, PriceState.NOT_YET_AVAILABLE, "Historical close was published after the sample decision"))
 						continue
 					try:
-						value = close_observation.close / by_key[(sessions[0], ticker_id)].close - 1 if channel is FeatureChannel.RELATIVE_CLOSE else math.log(close_observation.close)
+						anchor = next((by_key[(s, ticker_id)].close for s in sessions if (s, ticker_id) in by_key and availability_policy.observation_available_at(by_key[(s, ticker_id)].timing, timing.decision_cutoff, publication)), None) if sparse else by_key[(sessions[0], ticker_id)].close
+						value = close_observation.close / anchor - 1 if channel is FeatureChannel.RELATIVE_CLOSE else math.log(close_observation.close)
 					except (KeyError, ValueError, ZeroDivisionError):
 						continue
 					if not math.isfinite(value):
@@ -208,6 +219,10 @@ def construct_configured_features(
 					values.append(float(channel_observation.value))
 				else:
 					issues.append(_configured_issue(channel_observation, channel, session, ticker_id))
+			if sparse and (len(values)-row_start != len(specification.feature_order) or len(issues) != issue_start or (session, ticker_id) not in by_key or not availability_policy.observation_available_at(by_key[(session, ticker_id)].timing, timing.decision_cutoff, publication)):
+				del values[row_start:]
+				del issues[issue_start:]
+				values.extend([0.0] * len(specification.feature_order))
 	if issues:
 		quality, gap_length, provenance = combine_quality(quality_items)
 		return FeatureValues(specification, expected_sessions, None, tuple(issues), quality, gap_length, provenance)

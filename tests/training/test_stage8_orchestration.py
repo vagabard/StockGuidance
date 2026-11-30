@@ -124,3 +124,20 @@ def test_stage8_reordered_same_width_universe_is_rejected(samples, tmp_path):
 	)
 	with pytest.raises(ValueError, match="semantics differ"):
 		predict_sample(loaded, bad_sample)
+
+
+def test_sparse_configuration_options_are_decoded(samples, tmp_path):
+	import json
+	from stockguidance.config.history import HistoryLoadOptions
+	from stockguidance.features.specification import MissingHistoryPolicy
+	from stockguidance.training.configured import load_configured_job
+	job = replace(_configured_job(samples), channels=("relative_close", "present"), missing_history=MissingHistoryPolicy.ZERO_FILL, data_loading=HistoryLoadOptions(all_tickers=True))
+	path = tmp_path / "sparse.json"
+	payload = job.to_mapping()
+	payload["training"] = {}
+	payload["target"] = {"kind":"raw_return", "window_sessions":None}
+	path.write_text(json.dumps(payload))
+	decoded = load_configured_job(path)
+	assert decoded.data_loading.all_tickers
+	assert decoded.feature_spec((17,3)).missing_history is MissingHistoryPolicy.ZERO_FILL
+	assert decoded.feature_spec((17,3)).shape == (1,2,2)

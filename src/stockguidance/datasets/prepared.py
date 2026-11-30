@@ -23,7 +23,7 @@ from stockguidance.config.source import SourceIdentity
 from stockguidance.datasets.sample import Sample, TargetState
 from stockguidance.features.construction import FeatureValues
 from stockguidance.features.history_window import WindowState
-from stockguidance.features.specification import FeatureSpecification, channel_key
+from stockguidance.features.specification import MissingHistoryPolicy, FeatureSpecification, channel_key
 from stockguidance.market_data.availability import AvailabilityPolicy, ObservationTiming
 from stockguidance.market_data.closes import CloseIssue, CloseObservation, PriceState
 from stockguidance.market_data.identity import content_id
@@ -89,8 +89,10 @@ class PreparedHistory:
 		channels = []
 		for channel in self.features.feature_order:
 			key = channel_key(channel)
-			if key in ("relative_close", "close_over_first_window_close_minus_one"):
-				values = self.fields["close"][start:end] / self.fields["close"][start] - 1
+			if key == "present":
+				values = np.isfinite(self.fields["close"][start:end]).astype(np.float64)
+			elif key in ("relative_close", "close_over_first_window_close_minus_one"):
+				values = self.fields["close"][start:end] / self._anchors(start, end) - 1
 			elif key == "log_close":
 				values = np.log(self.fields["close"][start:end])
 			elif key in ("entry_open_return", "entry_open_over_previous_close_minus_one"):
@@ -99,10 +101,23 @@ class PreparedHistory:
 			else:
 				values = self.fields[key][start:end]
 			channels.append(values)
+		if self.features.missing_history is MissingHistoryPolicy.ZERO_FILL:
+			stacked = np.stack(channels, axis=-1)
+			present = np.isfinite(self.fields["close"][start:end]) & np.isfinite(stacked).all(axis=-1)
+			stacked[~present] = 0
+			return stacked.reshape(-1)
 		result = channels[0].reshape(-1) if len(channels) == 1 else np.stack(channels, axis=-1).reshape(-1)
 		if not np.isfinite(result).all():
 			raise PreparedFeaturesUnavailable("Prepared feature transformation is not finite")
 		return result
+
+	def _anchors(self, start: int, end: int) -> NDArray[np.float64]:
+		import numpy as np
+		closes = self.fields["close"][start:end]
+		if self.features.missing_history is not MissingHistoryPolicy.ZERO_FILL:
+			return closes[0]
+		valid = np.isfinite(closes) & (closes > 0)
+		return np.where(valid.any(axis=0), closes[valid.argmax(axis=0), np.arange(closes.shape[1])], np.nan)
 
 	def target_arrays(self, timing: DecisionTiming) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
 		import numpy as np
@@ -120,13 +135,14 @@ class PreparedHistory:
 			mean = baseline.mean(axis=0)
 			variance = ((baseline - mean) ** 2).mean(axis=0)
 		elif kind is TargetKind.RETURN_ZSCORE_CROSS_SECTIONAL:
-			mean = raw.mean()
-			variance = ((raw - mean) ** 2).mean()
+			mean = np.nanmean(raw)
+			variance = np.nanmean((raw - mean) ** 2)
 		else:
 			return raw, raw
 		result = np.divide(raw - mean, np.sqrt(variance), out=np.zeros_like(raw), where=variance != 0)
-		if not np.isfinite(result).all():
+		if self.features.missing_history is not MissingHistoryPolicy.ZERO_FILL and not np.isfinite(result).all():
 			raise ValueError("Prepared target transformation is not finite")
+		result[~np.isfinite(raw)] = np.nan
 		return raw, result
 
 	def sample(self, timing: DecisionTiming, cutoff: datetime | None = None) -> Sample:
@@ -145,8 +161,8 @@ class PreparedHistory:
 			raw, transformed = self.target_arrays(timing)
 			entry = self.position(timing.entry_session)
 			label_quality = QualityFlag(int(np.bitwise_or.reduce(self.quality[[entry+o for o in (*self.target.baseline_offsets,0,1)]].reshape(-1),initial=0)))
-			targets = TargetValues(tuple(raw), tuple(transformed),quality=label_quality)
-			state = TargetState.READY
+			targets = TargetValues(tuple(float(v) if np.isfinite(v) else None for v in raw), tuple(float(v) if np.isfinite(v) else None for v in transformed),quality=label_quality)
+			state = TargetState.READY if targets.ready else TargetState.UNAVAILABLE
 		revision = self.revision
 		return Sample(self.source, timing, features, WindowState.EXPECTED_AVAILABLE, self.target, targets, state, cutoff, revision, revision, self.calendar.version, AvailabilityPolicy.CURRENT_PREPARED)
 
@@ -214,7 +230,12 @@ class ArrayCase:
 
 	@property
 	def training_eligible(self) -> bool:
-		return self.timing.exit_session.closes_at <= self.label_cutoff
+		if self.timing.exit_session.closes_at > self.label_cutoff:
+			return False
+		if self.history.features.missing_history is MissingHistoryPolicy.ZERO_FILL:
+			import numpy as np
+			return bool(np.isfinite(self.history.target_arrays(self.timing)[1]).any())
+		return True
 
 	@property
 	def cache_key(self) -> str:
@@ -251,7 +272,7 @@ class ArrayTrainingDataset:
 
 	@property
 	def excluded(self) -> tuple[Sample, ...]:
-		return tuple(self.history.sample(d, self.training_cutoff) for d in self.decisions if d.exit_session.closes_at > self.training_cutoff)
+		return tuple(self.history.sample(case.timing, self.training_cutoff) for case in self.samples if not case.training_eligible)
 
 	@cached_property
 	def revision(self) -> str:
@@ -266,7 +287,10 @@ class ArrayTrainingDataset:
 		features = self.history.feature_array(timing).reshape(1, -1)
 		targets = self.history.target_arrays(timing)[1].reshape(1, -1)
 		if self.preprocessing is not None:
+			absent = (features.reshape(self.history.features.shape) == 0).all(axis=-1)
 			features = self.preprocessing.transform_inputs(features)
+			if self.history.features.missing_history is MissingHistoryPolicy.ZERO_FILL:
+				features.reshape(self.history.features.shape)[absent] = 0
 			targets = self.preprocessing.transform_outputs(targets)
 		self.history.timings["case_materialization_seconds"] = self.history.timings.get("case_materialization_seconds",0.0)+perf_counter()-started
 		self.history.timings["materialized_cases"] = self.history.timings.get("materialized_cases",0)+1

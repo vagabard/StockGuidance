@@ -7,7 +7,7 @@ from statistics import mean, stdev
 from stockguidance.runs.contracts import RunManifest, ReportState
 
 from stockguidance.reporting.documents import ReportKind, load_report
-from stockguidance.reporting.inspection import compare_saved_runs, inspect_saved_run, list_saved_runs
+from stockguidance.reporting.inspection import RunInspection, compare_saved_runs, inspect_saved_run, list_saved_runs
 from stockguidance.reporting.metrics import compare_simulations
 from stockguidance.reporting.groups import group_rows
 from stockguidance.reporting.market_benchmarks import spy_comparison_rows, spy_equity_overlay
@@ -22,6 +22,12 @@ class _SummaryService(RunDirectoryService):
 		super().__init__(root)
 		self._manifests: dict[str, RunManifest] = {}
 		self.inspections: dict[str, Any] = {}
+		self._listing: dict[bool, Any] = {}
+
+	def list_runs(self, *, include_invalid: bool = True) -> Any:
+		if include_invalid not in self._listing:
+			self._listing[include_invalid] = super().list_runs(include_invalid=include_invalid)
+		return self._listing[include_invalid]
 
 	def _read(self, run_id: str, ancestors: set[str], *, summary_only: bool = False) -> RunManifest:
 		if run_id not in self._manifests:
@@ -79,24 +85,22 @@ def _epoch_summary(rows: list[dict[str, Any]], show_spy: bool) -> list[dict[str,
 			parts.append(f"{name}: {value}")
 		labels[group] = " · ".join(parts) or "Portfolio"
 	buckets: dict[tuple[str, int], list[float]] = {}
-	benchmarks: dict[int, dict[str, float]] = {}
 	for row in rows:
 		epoch = int(row["Epoch"])
 		group = str(row.get("Parameter group", "portfolio"))
-		buckets.setdefault((group, epoch), []).append(float(row["Final value ($)"]))
-		if show_spy and "S&P 500 buy-and-hold ($)" in row:
-			scenario = str(row.get("Benchmark scenario", row.get("Training run", "benchmark")))
-			benchmarks.setdefault(epoch, {})[scenario] = float(row["S&P 500 buy-and-hold ($)"])
+		value = float(row["Final value ($)"])
+		if show_spy:
+			benchmark = row.get("S&P 500 buy-and-hold ($)")
+			if benchmark is None or float(benchmark) <= 0:
+				continue
+			value /= float(benchmark)
+		buckets.setdefault((group, epoch), []).append(value)
 	points = []
 	for (group, epoch), values in sorted(buckets.items()):
 		center = mean(values)
 		spread = stdev(values) if len(values) > 1 else 0.0
 		points.append({"Epoch": epoch, "Portfolio value ($)": center, "Lower": center - spread,
 			"Upper": center + spread, "Trials": len(values), "Series": labels[group]})
-	for epoch, scenarios in sorted(benchmarks.items()):
-		center = mean(scenarios.values())
-		points.append({"Epoch": epoch, "Portfolio value ($)": center, "Lower": center,
-			"Upper": center, "Trials": len(scenarios), "Series": "S&P 500 buy-and-hold (SPY)"})
 	return points
 
 
@@ -105,32 +109,40 @@ def _show_epoch_chart(st: Any, service: RunDirectoryService, run_id: str) -> Non
 	if not rows:
 		return
 	st.subheader("Final simulation value by training epoch")
-	show_spy = st.checkbox("Show S&P 500 buy-and-hold (SPY)", value=False, key=f"epoch-spy-{run_id}")
+	show_spy = st.checkbox("Relative to S&P 500", value=False, key=f"epoch-spy-{run_id}")
 	points = _epoch_summary(rows, show_spy)
 	if show_spy and any("S&P 500 buy-and-hold ($)" not in row for row in rows):
 		st.info("S&P 500 buy-and-hold data is unavailable for some checkpoints.")
-	radius = max(1.0, max(abs(point[bound] - 1000.0) for point in points for bound in ("Lower", "Upper")) * 1.1)
+	if not points:
+		return
+	center = 1.0 if show_spy else 1000.0
+	value_field = "Relative to S&P 500" if show_spy else "Portfolio value ($)"
+	value_format = ".3f" if show_spy else "$,.2f"
+	if show_spy:
+		for point in points:
+			point[value_field] = point.pop("Portfolio value ($)")
+	radius = max(0.01 if show_spy else 1.0, max(abs(point[bound] - center) for point in points for bound in ("Lower", "Upper")) * 1.1)
 	x = {"field": "Epoch", "type": "quantitative", "axis": {"values": sorted({int(str(row["Epoch"])) for row in rows}), "format": "d"}}
 	color = {"field": "Series", "type": "nominal", "legend": {"orient": "bottom", "labelLimit": 1000, "columns": 1, "title": "Parameters"}}
 	tooltip = [{"field": "Series", "type": "nominal"}, {"field": "Epoch", "type": "quantitative", "format": "d"},
-		{"field": "Portfolio value ($)", "type": "quantitative", "format": "$,.2f"},
-		{"field": "Lower", "type": "quantitative", "format": "$,.2f"},
-		{"field": "Upper", "type": "quantitative", "format": "$,.2f"}, {"field": "Trials", "type": "quantitative"}]
+		{"field": value_field, "type": "quantitative", "format": value_format},
+		{"field": "Lower", "type": "quantitative", "format": value_format},
+		{"field": "Upper", "type": "quantitative", "format": value_format}, {"field": "Trials", "type": "quantitative"}]
 	st.vega_lite_chart({
 		"data": {"values": points},
 		"layer": [
 			{"mark": {"type": "line", "point": True}, "encoding": {"x": x, "color": color, "tooltip": tooltip}},
 			{"mark": {"type": "errorbar", "ticks": True}, "encoding": {
 				"x": x, "y": {"field": "Lower", "type": "quantitative"}, "y2": {"field": "Upper"}, "color": color, "tooltip": tooltip}},
-			{"data": {"values": [{"Portfolio value ($)": 1000.0}]},
+			{"data": {"values": [{value_field: center}]},
 			 "mark": {"type": "rule", "color": "#808080", "strokeDash": [5, 4]},
-			 "encoding": {"tooltip": {"value": "Starting portfolio value: $1,000"}}},
+			 "encoding": {"tooltip": {"value": "Equal performance to S&P 500: 1" if show_spy else "Starting portfolio value: $1,000"}}},
 		],
 		"encoding": {
-			"y": {"field": "Portfolio value ($)", "type": "quantitative", "axis": {"format": "$,.2f"}, "scale": {"zero": False, "nice": False, "domain": [1000.0 - radius, 1000.0 + radius]}},
+			"y": {"field": value_field, "type": "quantitative", "axis": {"format": value_format}, "scale": {"zero": False, "nice": False, "domain": [center - radius, center + radius]}},
 		},
 	}, use_container_width=True)
-	st.caption("Lines show the mean final value across completed trials for each parameter combination. Error bars show ±1 sample standard deviation (zero for a single trial); tooltips show trial counts. The single SPY line averages distinct evaluation scenarios, counting each scenario once across parameter combinations and seeds. The scale stays centered at $1,000.")
+	st.caption("Lines show the mean final value across completed trials for each parameter combination. Error bars show ±1 sample standard deviation (zero for a single trial); tooltips show trial counts. Relative mode divides each trial's final portfolio value by its S&P buy-and-hold value for the same dates, then computes the mean and error bars. Missing benchmarks are excluded. The scale is centered at 1 in relative mode and $1,000 otherwise.")
 
 
 def _show_performance(st: object, document: object) -> None:
@@ -183,7 +195,8 @@ def _inspect(service: RunDirectoryService, run_id: str) -> Any:
 	if not isinstance(service, _SummaryService):
 		return inspect_saved_run(service, run_id)
 	if run_id not in service.inspections:
-		service.inspections[run_id] = inspect_saved_run(service, run_id)
+		manifest = service.read(run_id)
+		service.inspections[run_id] = RunInspection(manifest, None, None, None, service.children(run_id, include_invalid=True), None)
 	return service.inspections[run_id]
 
 
@@ -202,7 +215,7 @@ def _show_saved_runs(st: Any) -> None:
 	status_value = str(selectbox("Status", ["all", *(item.value for item in RunStatus)]))
 	cache_resource = getattr(st, "cache_resource", None)
 	if callable(cache_resource):
-		service_factory = cache_resource(ttl=10, max_entries=4, show_spinner=False)(_summary_service)
+		service_factory = cache_resource(ttl=60, max_entries=4, show_spinner=False)(_summary_service)
 		if st.button("Refresh saved runs"):
 			service_factory.clear()
 		service = service_factory(str(runs_root.resolve()))
@@ -236,15 +249,17 @@ def _show_saved_runs(st: Any) -> None:
 				st.dataframe([{"Run": item.manifest.run_id, "Status": item.manifest.status.value} for item in comparison.inspections])
 				if comparison.differences:
 					st.dataframe([{"Field": item.path, "Left": str(item.left), "Right": str(item.right)} for item in comparison.differences])
-	if inspection.report_error is not None:
-		error = getattr(st, "error", None)
-		if callable(error):
-			error(inspection.report_error)
 	if inspection.children:
 		child_table = [{"run_id": child.run_id, "status": None if child.manifest is None else child.manifest.status.value, "operation": None if child.manifest is None else child.manifest.operation.value, "valid": child.valid} for child in inspection.children]
 		dataframe = getattr(st, "dataframe", None)
 		if callable(dataframe):
 			dataframe(child_table)
+	if st.checkbox("Load detailed report", value=False, key=f"report-details-{selected_id}"):
+		inspection = inspect_saved_run(service, selected_id)
+	if inspection.report_error is not None:
+		error = getattr(st, "error", None)
+		if callable(error):
+			error(inspection.report_error)
 	if inspection.report is not None:
 		if inspection.report.kind is ReportKind.GROUP:
 			dataframe = getattr(st, "dataframe", None)

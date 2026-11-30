@@ -106,7 +106,7 @@ class FittedTransform:
 		import numpy as np
 
 		array = cast("NDArray[np.float64]", np.asarray(values, dtype=np.float64))
-		if array.ndim == 0 or not np.isfinite(array).all():
+		if array.ndim == 0 or np.isinf(array).any() or (self.axis == "flattened_input_coordinate" and np.isnan(array).any()):
 			raise ValueError("Normalization input must be finite and non-scalar")
 		if self.axis == "flattened_input_coordinate":
 			if array.ndim != 2 or array.shape[1] != len(self.location):
@@ -122,7 +122,8 @@ class FittedTransform:
 			result = (array - self.location[0]) / self.scale[0]
 			if self.constant[0]:
 				result[...] = 0.0
-		if not np.isfinite(result).all():
+		result[np.isnan(array)] = np.nan
+		if np.isinf(result).any():
 			raise ValueError("Normalization produced non-finite values")
 		return np.ascontiguousarray(result, dtype=np.float64)
 
@@ -200,7 +201,16 @@ class FittedPreprocessing:
 			raise ValueError("Fitted preprocessing method does not match its specification")
 
 	def transform_inputs(self, values: object) -> "NDArray[np.float64]":
-		return self.input.transform(values)
+		result = self.input.transform(values)
+		if "present" in self.feature_order:
+			import numpy as np
+			shape = (len(result), -1, len(self.ticker_ids), len(self.feature_order))
+			original = np.asarray(values).reshape(shape)
+			view = result.reshape(shape)
+			index = self.feature_order.index("present")
+			view[..., index] = original[..., index]
+			view[original[..., index] == 0] = 0
+		return result
 
 	def transform_outputs(self, values: object) -> "NDArray[np.float64]":
 		return self.output.transform(values)
@@ -238,7 +248,7 @@ def _validate_training_arrays(features: object, targets: object) -> tuple["NDArr
 	outputs = cast("NDArray[np.float64]", np.asarray(targets, dtype=np.float64))
 	if inputs.ndim != 2 or outputs.ndim != 2 or inputs.shape[0] != outputs.shape[0] or inputs.shape[0] == 0 or inputs.shape[1] == 0 or outputs.shape[1] == 0:
 		raise ValueError("Fitted preprocessing requires nonempty two-dimensional training arrays")
-	if not np.isfinite(inputs).all() or not np.isfinite(outputs).all():
+	if not np.isfinite(inputs).all() or np.isinf(outputs).any():
 		raise ValueError("Fitted preprocessing cannot fit non-finite training arrays")
 	return np.ascontiguousarray(inputs), np.ascontiguousarray(outputs)
 
@@ -251,7 +261,7 @@ def _fit_transform(method: NormalizationMethod, values: "NDArray[np.float64]", a
 		flat = values
 	else:
 		count = 1
-		flat = values.reshape(-1, 1)
+		flat = values[np.isfinite(values)].reshape(-1, 1)
 	if method is NormalizationMethod.NONE:
 		location, scale = np.zeros(count, dtype=np.float64), np.ones(count, dtype=np.float64)
 		constant = np.zeros(count, dtype=bool)
@@ -333,7 +343,9 @@ def _fit_indexed_preprocessing(dataset: object, specification: PreprocessingSpec
 		if method is not NormalizationMethod.NONE:
 			for index in range(len(dataset.eligible)):
 				x, y = dataset.case_arrays(index)
-				values = y.reshape(-1, 1) if output else x.reshape(1, -1)
+				values = y[np.isfinite(y)].reshape(-1, 1) if output else x.reshape(1, -1)
+				if len(values) == 0:
+					continue
 				n = len(values)
 				batch_mean = values.mean(axis=0)
 				delta = batch_mean-mean

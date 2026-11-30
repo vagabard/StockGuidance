@@ -20,7 +20,7 @@ from stockguidance.database.table_names import TableNames, TableRole, load_table
 from stockguidance.database.write_connections import WriteConnectionFactory
 from stockguidance.database.configuration import load_database_configuration
 from stockguidance.datasets.prepared import PreparedHistory
-from stockguidance.features.specification import FeatureSpecification, FeatureSpecV2, SignalMode, PriceZScore, PriceDeltaZScore, VolumeZScore, channel_key
+from stockguidance.features.specification import MissingHistoryPolicy, FeatureSpecification, FeatureSpecV2, SignalMode, PriceZScore, PriceDeltaZScore, VolumeZScore, channel_key
 from stockguidance.market_data.quality import QualityFlag
 from stockguidance.targets.specification import TargetSpecification
 from stockguidance.universe.endpoints import EndpointSelection, evenly_spaced, trim_candidates
@@ -96,12 +96,16 @@ def load_prepared_history(
 		raise ValueError("History batch and fetch sizes must be positive integers")
 	if not decisions:
 		raise ValueError("Prepared history requires explicit decisions")
+	sparse = features.missing_history is MissingHistoryPolicy.ZERO_FILL
+	all_tickers = options is not None and options.all_tickers
+	if all_tickers and not sparse:
+		raise ValueError("all_tickers requires features.missing_history=zero_fill")
 	timer = Timings()
 	timer.values.update(ticker_batch_size=batch_size,fetch_rows=fetch_size,max_array_bytes=max_array_bytes)
 	with timer.phase("total preparation"):
 		with timer.phase("date resolution"):
 			names = table_names or (load_database_configuration(source.database_config).load_table_names() if source.database_config.is_file() else load_table_names())
-			settings = selection or EndpointSelection(ticker_ids=features.ticker_ids)
+			settings = selection or (EndpointSelection() if all_tickers else EndpointSelection(ticker_ids=features.ticker_ids))
 			if preserve_universe and (settings.ticker_ids != features.ticker_ids or settings.trim_percent or filters != UniverseFilters()):
 				raise ValueError("Preserving a model universe requires its exact ordered ticker IDs and no selection filters")
 			labels = decisions if label_decisions is None else label_decisions
@@ -152,7 +156,7 @@ def load_prepared_history(
 				require_simplified_schema(cursor, names)
 				days = tuple(s.session_date for s in sessions)
 				session_rows = list(rows(f"SELECT id,transaction_date,raw_complete,raw_revision FROM {date_table} WHERE transaction_date IN ({marks(days)}) ORDER BY transaction_date", days, "session coverage"))
-				if len(session_rows) != len(days) or any(not r[2] or not r[3] for r in session_rows):
+				if not sparse and (len(session_rows) != len(days) or any(not r[2] or not r[3] for r in session_rows)):
 					by_day = {str(r[1]): r for r in session_rows}
 					problems = []
 					for reason, affected in (
@@ -171,8 +175,10 @@ def load_prepared_history(
 						+ ". Run update_market_data for the requested dates and warmup"
 					)
 				date_ids = {str(r[1]): int(r[0]) for r in session_rows}
+				for index, day in enumerate(days):
+					date_ids.setdefault(str(day), -(index+1))
 				ids = tuple(date_ids[str(s.session_date)] for s in sessions)
-				if not DatabaseReadinessGuard(names).check(ReadScope(date_ids=ids), transaction).ready:
+				if not DatabaseReadinessGuard(names).check(ReadScope(date_ids=tuple(i for i in ids if i > 0)), transaction).ready:
 					raise PreparationRequired("An unfinished database operation overlaps this run; complete update_market_data first")
 				identity_where = ""
 				identity_parameters: tuple[object,...] = ()
@@ -182,6 +188,10 @@ def load_prepared_history(
 				elif settings.tickers is not None:
 					identity_where = f" WHERE label IN ({marks(settings.tickers)})"
 					identity_parameters = settings.tickers
+				elif all_tickers:
+					membership_ids = tuple(date_ids[str(s.session_date)] for s in sessions if decisions[0].entry_session.sequence <= s.sequence <= decisions[-1].entry_session.sequence)
+					identity_where = f" WHERE EXISTS (SELECT 1 FROM {prices} p WHERE p.ticker_id=t.id AND p.date_id IN ({marks(membership_ids)}) AND p.state_id IN (1,4) AND p.close>0)"
+					identity_parameters = membership_ids
 				else:
 					# Endpoint probes discard inactive symbols before full coverage scans.
 					identity_where = f" WHERE EXISTS (SELECT 1 FROM {prices} p WHERE p.ticker_id=t.id AND p.date_id=%s AND p.state_id IN (1,4) AND p.close>0) AND EXISTS (SELECT 1 FROM {prices} p WHERE p.ticker_id=t.id AND p.date_id=%s AND p.state_id IN (1,4) AND p.close>0)"
@@ -211,7 +221,7 @@ def load_prepared_history(
 						family = "price" if isinstance(stored_channel,PriceZScore) else "price_delta" if isinstance(stored_channel,PriceDeltaZScore) else "volume"
 						definition = ZScoreSeriesDefinition(source_key(source.identity),calendar.calendar_id,ZScoreFamily(family),stored_channel.window,VOLUME_CALCULATION_VERSION if family=="volume" else CALCULATION_VERSION,FLOAT32_PRECISION,DELTA_DEFINITION if family=="price_delta" else "not_applicable")
 						complete = list(rows(f"SELECT COUNT(*) FROM {series} WHERE series_key=%s AND date_id IN ({marks(scope_ids)})", (definition.series_key, *scope_ids), f"{key} preparation"))
-						if int(complete[0][0]) != len(scope_ids):
+						if not sparse and int(complete[0][0]) != len(scope_ids):
 							missing = tuple(str(r[0]) for r in rows(
 								f"SELECT d.transaction_date FROM {date_table} d LEFT JOIN {series} z ON z.date_id=d.id AND z.series_key=%s WHERE d.id IN ({marks(scope_ids)}) AND z.date_id IS NULL ORDER BY d.transaction_date",
 								(definition.series_key, *scope_ids), f"{key} missing preparation dates"))
@@ -227,7 +237,7 @@ def load_prepared_history(
 						batch = candidates[offset:offset+batch_size]
 						counts.update((int(r[0]),int(r[1])) for r in rows(f"SELECT ticker_id,COUNT(*) FROM {table} WHERE ticker_id IN ({marks(batch)}) AND date_id IN ({marks(scope_ids)}) AND {predicate} GROUP BY ticker_id", (*batch,*scope_ids), f"{key} coverage batch {offset//batch_size+1}"))
 					missing_tickers = [t for t in candidates if counts.get(t,0)!=len(scope_ids)]
-					if preserve_universe:
+					if preserve_universe or sparse:
 						coverage_gaps[key] = missing_tickers
 					else:
 						exclusions[key] = missing_tickers
@@ -310,12 +320,12 @@ def load_prepared_history(
 								raise ValueError("Bulk query returned a non-finite value")
 							arrays[key][i,j] = value
 							quality[i,j] |= int(QualityFlag.INTERPOLATED_SINGLE) if table==prices and int(flag)==4 else 0 if table==prices else int(flag)
-						if not preserve_universe and int(seen.sum()) != len(scope_ids)*len(batch):
+						if not preserve_universe and not sparse and int(seen.sum()) != len(scope_ids)*len(batch):
 							raise ValueError("Bulk query omitted a selected session/ticker key")
 		with timer.phase("history identity"):
 			selected_features = replace(features,ticker_ids=candidates)
-			selection_result = {"schema":"prepared-universe-1", "selection_mode":"explicit_subset" if settings.tickers or settings.ticker_ids else "stable_id", "ticker_ids":list(candidates), "ticker_labels":[identities[t] for t in candidates], "candidate_count":len(original), "selected_count":len(candidates), "exclusions":exclusions, "excluded_ids":[t for t in original if t not in set(candidates)], "excluded_labels":[identities[t] for t in original if t not in set(candidates)], "coverage_required_sessions":len(sessions)}
-			selection_result.update(universe_preserved=preserve_universe, coverage_gaps=coverage_gaps)
+			selection_result = {"schema":"prepared-universe-1", "selection_mode":"explicit_subset" if settings.tickers or settings.ticker_ids else "any_in_range" if all_tickers else "stable_id", "ticker_ids":list(candidates), "ticker_labels":[identities[t] for t in candidates], "candidate_count":len(original), "selected_count":len(candidates), "exclusions":exclusions, "excluded_ids":[t for t in original if t not in set(candidates)], "excluded_labels":[identities[t] for t in original if t not in set(candidates)], "coverage_required_sessions":len(sessions)}
+			selection_result.update(all_tickers=all_tickers, missing_history=features.missing_history.value, universe_preserved=preserve_universe, coverage_gaps=coverage_gaps)
 			history = PreparedHistory(source.identity,calendar,sessions,selected_features,target,arrays,quality,selection_result,timer.values)
 			selection_result["data_version"] = getattr(history,"revision")
 	return history

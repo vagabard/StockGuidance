@@ -100,7 +100,7 @@ def _population_moments(values: tuple[float, ...]) -> tuple[float, float]:
 	return mean, variance
 
 
-def construct_targets(specification: TargetSpecification, ticker_ids: tuple[int, ...], entry: TradingSession, exit_session: TradingSession, data: CloseData) -> TargetValues:
+def construct_targets(specification: TargetSpecification, ticker_ids: tuple[int, ...], entry: TradingSession, exit_session: TradingSession, data: CloseData, *, allow_missing: bool = False) -> TargetValues:
 	require_next_session(entry, exit_session)
 	by_key = {(item.timing.session, item.ticker_id): item for item in data.observations}
 	needed_sessions = target_dependency_sessions(specification, entry, exit_session, data.query.scope.sessions)
@@ -150,12 +150,12 @@ def construct_targets(specification: TargetSpecification, ticker_ids: tuple[int,
 		statistics = TargetStatistics(specification.kind, baseline_sessions, tuple(means), tuple(variances))
 		transformed = tuple(transformed_values)
 	elif isinstance(specification, TargetSpecV2) and specification.kind is TargetKind.RETURN_ZSCORE_CROSS_SECTIONAL:
-		if any(value is None for value in raw) or issues:
+		if ((any(value is None for value in raw) or issues) and not allow_missing) or not any(value is not None for value in raw):
 			transformed = tuple(None for _ in raw)
 		else:
 			complete = tuple(value for value in raw if value is not None)
 			mean, variance = _population_moments(complete)
-			transformed = tuple(0.0 if variance == 0 else (value - mean) / math.sqrt(variance) for value in complete)
+			transformed = tuple(None if value is None else 0.0 if variance == 0 else (value - mean) / math.sqrt(variance) for value in raw)
 			statistics = TargetStatistics(specification.kind, (entry,), (mean,), (variance,))
 	quality, gap_length, provenance = combine_quality([*(item for item in data.observations if item.timing.session in needed and item.ticker_id in ticker_ids), *issues])
 	return TargetValues(raw, transformed, issues, quality, gap_length, provenance, statistics)
