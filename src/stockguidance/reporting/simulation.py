@@ -87,17 +87,17 @@ def spy_comparison_payload(result: SimulationResult) -> dict[str, object]:
 		"execution_evidence": evidence, "execution_revision": content_id(evidence), **portfolios}
 
 
-def simulation_payload(result: SimulationResult, *, schema: str = "stockguidance-simulation-1") -> dict[str, object]:
+def simulation_payload(result: SimulationResult, *, schema: str = "stockguidance-simulation-1", detailed: bool = True) -> dict[str, object]:
 	if schema not in ("stockguidance-simulation-1", "stockguidance-simulation-2"):
 		raise ValueError("Unsupported simulation report schema")
 	request = result.request
 	final = None if not result.valuations else valuation_payload(result.valuations[-1])
-	evidence = [execution_frame_payload(frame) for frame in result.execution_frames]
+	evidence = [execution_frame_payload(frame) for frame in result.execution_frames] if detailed else []
 	dynamic = any(item.resolution_metadata for item in result.forecasts)
 	return {
 		"dynamic_universe":dynamic,
 		"schema": schema, "successful": result.successful, "complete": result.complete,
-		"replay": {"saved_scores": True, "execution_quotes": True, "coverage": "full_model_universe"} if schema == "stockguidance-simulation-2" else None,
+		"replay": {"saved_scores": detailed, "execution_quotes": detailed, "coverage": "full_model_universe" if detailed else "portfolio_results"} if schema == "stockguidance-simulation-2" else None,
 		"model_policy": result.score_policy.policy.value, "retrain_every_buy_decisions": result.score_policy.retrain_every_buy_decisions,
 		"cadence_basis": "scheduled_buy_decisions_from_allocation_anchor_including_skips",
 		"evaluation": "fixed_pre_period_model" if result.score_policy.retrain_every_buy_decisions is None else "chronological_retraining",
@@ -112,11 +112,11 @@ def simulation_payload(result: SimulationResult, *, schema: str = "stockguidance
 		"eligibility": asdict(request.eligibility), "top_k": request.top_k,
 		"initial_portfolio": portfolio_payload(result.initial), "final_portfolio": portfolio_payload(result.final), "final_valuation": final,
 		"plans": [order_plan_payload(item) for item in result.plans],
-		"decisions": [{"resolution":item.resolution_metadata,"ticker_ids":list(item.sample.features.specification.ticker_ids),"entry_session": item.sample.timing.entry_session.session_date.isoformat(), "decision_cutoff": item.sample.timing.decision_cutoff.isoformat(), "artifact_id": item.artifact_id, "members": [{"artifact_id": identity, "weight": weight} for identity, weight in zip(item.prediction.member_artifact_ids, item.prediction.member_weights)], "feature_identity": item.sample.feature_cache_key, "data_revision": item.prediction.data_revision, "scores": [asdict(score) for score in item.prediction.scores], "ranking": [asdict(score) for score in item.prediction.ranking], "eligibility": [eligibility_payload(eligibility, detailed=schema == "stockguidance-simulation-2") for eligibility in item.prediction.eligibility]} for item in result.forecasts],
+		"decisions": [{"resolution":item.resolution_metadata,"ticker_ids":list(item.sample.features.specification.ticker_ids) if detailed else [],"entry_session": item.sample.timing.entry_session.session_date.isoformat(), "decision_cutoff": item.sample.timing.decision_cutoff.isoformat(), "artifact_id": item.artifact_id, "members": [{"artifact_id": identity, "weight": weight} for identity, weight in zip(item.prediction.member_artifact_ids, item.prediction.member_weights)], "feature_identity": item.sample.feature_cache_key, "data_revision": item.prediction.data_revision, "scores": [asdict(score) for score in item.prediction.scores] if detailed else [], "ranking": [asdict(score) for score in item.prediction.ranking], "eligibility": [eligibility_payload(eligibility, detailed=schema == "stockguidance-simulation-2") for eligibility in item.prediction.eligibility] if detailed else []} for item in result.forecasts],
 		"training_runs": [{"decision_cutoff": timing.decision_cutoff.isoformat(), "entry_session": timing.entry_session.session_date.isoformat(), "result": training_payload(training)} for timing, training in result.training_runs],
 		"events": [event_payload(item) for item in result.events], "equity": [valuation_payload(item) for item in result.valuations],
 		"realized_trades": [{"allocation": item.allocation, **position_payload(item.position), "actual_exit_session": item.exit_session_date, "exit_price": str(item.exit_price), "net_proceeds": str(item.net_proceeds), "realized_pnl": str(item.realized_pnl), "net_return": str(item.net_return), "close_return": item.close_return, "actual_price_return": item.actual_price_return, "exited_on_time": item.exited_on_time} for item in result.trades],
-		"benchmarks": [{"entry_session": item.entry.timing.entry_session.session_date.isoformat(), "exit_session": item.entry.timing.exit_session.session_date.isoformat(), "universe_at_decision": list(item.entry.eligible_tickers), "selected_at_decision": list(item.entry.selected_tickers), "close_returns": [{"ticker_id": ticker_id, "return": value} for ticker_id, value in item.returns], "equal_weight_return": item.equal_weight_return, "selected_return": item.selected_return, "selected_percentiles": [{"ticker_id": ticker_id, "percentile": percentile} for ticker_id, percentile in item.selected_percentiles], "complete": item.complete} for item in result.benchmarks],
+		"benchmarks": [{"entry_session": item.entry.timing.entry_session.session_date.isoformat(), "exit_session": item.entry.timing.exit_session.session_date.isoformat(), "universe_at_decision": list(item.entry.eligible_tickers) if detailed else [], "selected_at_decision": list(item.entry.selected_tickers), "close_returns": [{"ticker_id": ticker_id, "return": value} for ticker_id, value in item.returns] if detailed else [], "equal_weight_return": item.equal_weight_return, "selected_return": item.selected_return, "selected_percentiles": [{"ticker_id": ticker_id, "percentile": percentile} for ticker_id, percentile in item.selected_percentiles], "complete": item.complete} for item in result.benchmarks],
 		"benchmark_policy": "decision_eligible_universe_close_T_to_close_T_plus_1_strict_lower_percentiles_no_missing_outcome_redistribution",
 		"spy_comparison": spy_comparison_payload(result),
 		"prediction_cache": "disabled",

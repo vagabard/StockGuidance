@@ -1,4 +1,10 @@
-from dataclasses import dataclass
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+	from stockguidance.artifacts.loading import LoadedModel
 from datetime import date, datetime
 from enum import StrEnum
 
@@ -72,3 +78,5 @@ class TrainingResult:
 	final_training_timing: LoopTiming | None = None
 	evaluation_timing: LoopTiming | None = None
 	batch_storage: dict[str,object] | None = None
+	resident_model: LoadedModel | None = field(default=None, repr=False, compare=False)
+	artifact_persisted: bool = True

@@ -215,3 +215,34 @@ def test_gpu_storage_preserves_training_results_and_checkpoint_resume(history,tm
 		assert torch.equal(value,resume_state[name])
 	assert full.training_mae == pytest.approx(streamed.training_mae,rel=1e-6)
 	assert full.artifact.artifact_id == resumed.artifact.artifact_id
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for resident simulation session")
+def test_simulation_session_keeps_gpu_model_optimizer_and_batches(history, tmp_path, monkeypatch):
+	from stockguidance.training import service
+	from stockguidance.training.session import TrainingSession
+	dataset = cases(history)
+	config = TrainingConfig(model=ModelSpec(hidden_widths=(4,)), device=DeviceChoice.CUDA,
+		batch_storage=BatchStorage.GPU, epochs=4, batch_size=2, shuffle=True, learning_rate=0.001)
+	full = train_model(dataset, config, tmp_path / "full.sgmodel")
+	prepare = service.prepare_batch_sources
+	calls = []
+	def prepare_once(*args):
+		calls.append(True)
+		return prepare(*args)
+	monkeypatch.setattr(service, "prepare_batch_sources", prepare_once)
+	monkeypatch.setattr(service, "export_artifact", lambda *args: pytest.fail("Simulation exported a model"))
+	monkeypatch.setattr(service, "save_checkpoint", lambda *args, **kwargs: pytest.fail("Simulation saved a checkpoint"))
+	session = TrainingSession()
+	first = train_model(dataset, replace(config, epochs=2), tmp_path / "unused", session=session)
+	model, optimizer, sources = session.state["model"], session.state["optimizer"], session.state["sources"]
+	assert next(model.parameters()).is_cuda
+	session.expected_epoch = 2
+	final = train_model(dataset, config, tmp_path / "unused", session=session)
+	assert calls == [True]
+	assert final.resident_model.model is first.resident_model.model is model
+	assert session.state["optimizer"] is optimizer and session.state["sources"] is sources
+	assert final.batch_storage["selected"] == "gpu"
+	for name, value in load_artifact(full.artifact).model.state_dict().items():
+		assert torch.equal(value, model.state_dict()[name].cpu())
+	assert not (tmp_path / "unused").exists()

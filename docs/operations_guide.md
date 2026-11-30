@@ -624,6 +624,17 @@ It starts with pre-period history; the global training range does not authorize
 future outcomes. Repeatedly tuning against the same test range makes it a
 development holdout; reserve another later period for final evaluation.
 
+Simulation trials, including sweeps, keep newly trained models in memory rather
+than exporting inference artifacts. With `--simulate-every`, training continues
+in the same session between epoch stops: the model, optimizer, scheduler, and
+prepared batches remain on their selected device. Simulations run inference on
+that device. Independent date/seed trials each start a fresh training session.
+Portfolio curves, trades, training metrics, and SPY comparisons are saved; full
+score histories and replay quotes are omitted from these performance reports.
+The reports cannot resume interrupted training or replay saved scores. Use the
+standalone training command when you need a reusable model or disk checkpoint.
+Existing fixed-model simulations continue to use their supplied artifact.
+
 Both allocation policies buy at T's close and sell at the next trading close.
 Sale proceeds rest until the next exchange session. Staggered halves have
 independent balances; missed decisions never shift the anchored schedule.

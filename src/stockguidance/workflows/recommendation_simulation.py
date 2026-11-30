@@ -76,7 +76,7 @@ def simulate_recommendations(configuration: SimulationConfiguration, options: Si
 		default_training = asdict(training_config)
 		default_training.pop("model")
 		training_config = decode_training_configuration(training_overrides.get("training",base.get("training",default_training)),training_overrides.get("model",base.get("model",asdict(training_config.model))))
-	plan = WalkForwardTraining(labels,training_config,options.artifacts_directory,settings.every_buy_decisions)
+	plan = WalkForwardTraining(labels,training_config,options.artifacts_directory,settings.every_buy_decisions,options.session is not None)
 	spy = load_spy_prices(source,connect,names,boundary,calendar,request.start,request.end,configuration.audit_cutoff,history=history)
 	result = simulate(request,boundary,calendar,PreparedRecommendationScores(plan,signals,setup.start),RepositoryExecutionPrices(boundary,history,configuration.audit_cutoff),spy_prices=spy)
 	return replace(result,data_preparation={"selection":history.selection,"timings":history.timings})

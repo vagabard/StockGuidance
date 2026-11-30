@@ -1,5 +1,5 @@
 from typing import Any
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Protocol
@@ -24,6 +24,7 @@ from stockguidance.recommendations.eligibility import EligibilityState, assess_e
 from stockguidance.recommendations.scoring import RankedPrediction, predict_ranking
 from stockguidance.simulation.configuration import EvaluationPolicy, ScorePolicy, SimulationRequest
 from stockguidance.training.configuration import TrainingConfig
+from stockguidance.training.session import TrainingSession
 from stockguidance.training.result import TrainingResult
 from stockguidance.workflows.recommendation_dependencies import HistoryTrainer
 from stockguidance.workflows.train_model import HistoryTrainingRequest, train_from_history
@@ -112,6 +113,7 @@ class WalkForwardTraining:
 	configuration: TrainingConfig
 	artifact_directory: Path
 	every_buy_decisions: int = 1
+	transient: bool = False
 
 	def __post_init__(self) -> None:
 		ScorePolicy(EvaluationPolicy.CHRONOLOGICAL_RETRAIN, self.every_buy_decisions)
@@ -151,11 +153,12 @@ class ChronologicalModelScores:
 			if not decisions:
 				raise ValueError("No historical training decisions precede the evaluation decision")
 			path = self.plan.artifact_directory / f"decision-{timing.entry_session.session_date.isoformat()}.sgmodel"
-			training_request = HistoryTrainingRequest(decisions, timing.decision_cutoff, request.features, request.target, self.plan.configuration, path, availability_policy=request.availability_policy, data_snapshot=request.data_snapshot)
+			training_request = HistoryTrainingRequest(decisions, timing.decision_cutoff, request.features, request.target, self.plan.configuration, path, availability_policy=request.availability_policy, data_snapshot=request.data_snapshot, session=TrainingSession() if self.plan.transient else None)
 			training = self.trainer(training_request, self.signals.boundary, self.signals.calendar, self.signals.publication, self.signals.closes)
-			artifact = load_recommendation_artifact(training.artifact, ArtifactKind.MODEL)
+			artifact = training.resident_model or load_recommendation_artifact(training.artifact, ArtifactKind.MODEL)
 			validate_model(artifact, request, timing, self.signals.calendar)
 			self.artifact = artifact
+			training = replace(training, resident_model=None)
 			self._training_runs.append((timing, training))
 		return self.signals.forecast(self.artifact, request, timing, training)
 
@@ -169,6 +172,7 @@ class PreEvaluationTraining:
 	artifact_directory: Path
 	checkpoint_path: Path | None = None
 	resume_from: Path | None = None
+	session: TrainingSession | None = None
 
 	def __post_init__(self) -> None:
 		if not isinstance(self.decisions, tuple) or not self.decisions:
@@ -222,13 +226,15 @@ class TrainThenSimulateScores:
 				path,
 				checkpoint_path=self.plan.checkpoint_path,
 				resume_from=self.plan.resume_from,
+				session=self.plan.session,
 				availability_policy=request.availability_policy,
 				data_snapshot=request.data_snapshot,
 			)
 			training = self.trainer(training_request, self.signals.boundary, self.signals.calendar, self.signals.publication, self.signals.closes)
-			artifact = load_recommendation_artifact(training.artifact, ArtifactKind.MODEL)
+			artifact = training.resident_model or load_recommendation_artifact(training.artifact, ArtifactKind.MODEL)
 			validate_model(artifact, request, timing, self.signals.calendar, fixed=True)
 			self.artifact = artifact
+			training = replace(training, resident_model=None)
 			self._training = (timing, training)
 		return self.signals.forecast(self.artifact, request, timing, training)
 

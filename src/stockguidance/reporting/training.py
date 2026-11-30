@@ -7,7 +7,7 @@ from stockguidance.market_data.availability import AvailabilityPolicy
 def training_payload(result: TrainingResult) -> dict[str, object]:
 	return {
 		"schema": "stockguidance-training-1", "successful": True,
-		"artifact": {"path": str(result.artifact.path), "artifact_id": result.artifact.artifact_id},
+		"artifact": {"path": str(result.artifact.path) if result.artifact_persisted else None, "artifact_id": result.artifact.artifact_id, "persisted": result.artifact_persisted},
 		"completed_epochs": result.completed_epochs, "training_samples": result.training_samples,
 		"training_mae": result.training_mae, "training_metric_scope": "in_sample",
 		"evaluation_kind": result.evaluation_kind.value, "evaluation_mae": result.evaluation_mae,

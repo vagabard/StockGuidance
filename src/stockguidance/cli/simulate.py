@@ -154,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
 		return 2 if request_error else 1
 	try:
 		result = experiment.results[0]
-		output = json.dumps(simulation_payload(result), sort_keys=True, allow_nan=False) if arguments.format == "json" else render_simulation(result)
+		output = json.dumps(simulation_payload(result, detailed=all(training.artifact_persisted for _, training in result.training_runs)), sort_keys=True, allow_nan=False) if arguments.format == "json" else render_simulation(result)
 		print(output)
 		return 0 if result.successful and result.complete else 2 if result.successful else 1
 	except Exception:

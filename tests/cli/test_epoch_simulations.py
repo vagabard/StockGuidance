@@ -4,7 +4,7 @@ import json
 import pytest
 import torch
 
-from stockguidance.artifacts.loading import load_artifact
+from stockguidance.training.configuration import DeviceChoice
 from stockguidance.cli import simulate as cli
 from stockguidance.cli import simulate_sweep
 from stockguidance.reporting.documents import load_report
@@ -54,10 +54,24 @@ def test_sweep_plan_includes_each_epoch_without_loading_database(tmp_path, monke
 		assert [row["epochs"] for row in rows] == [50,100,125]
 
 
-def test_checkpoint_simulations_resume_and_match_uninterrupted_training(simulation, simulation_json, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"))])
+def test_resident_simulations_match_uninterrupted_training_without_artifacts(simulation, simulation_json, tmp_path, monkeypatch, capsys, device):
+	from stockguidance.simulation import score_source
+	train = score_source.train_from_history
+	captured = []
+	def capture(request, *args):
+		result = train(request, *args)
+		assert next(result.resident_model.model.parameters()).device.type == device
+		def check_device(model, inputs):
+			assert inputs[0].device == next(model.parameters()).device
+		result.resident_model.model.register_forward_pre_hook(check_device)
+		captured.append((request.configuration.seed, request.configuration.epochs,
+			id(result.resident_model.model), {key: value.detach().cpu().clone() for key, value in result.resident_model.model.state_dict().items()}))
+		return result
+	monkeypatch.setattr(score_source, "train_from_history", capture)
 	# Avoid collecting repository provenance for every disposable fixture run.
 	monkeypatch.setattr(run_service, "_git_identity", lambda *args: {})
-	training = asdict(replace(simulation.configuration, learning_rate_gamma=0.9, shuffle=True))
+	training = asdict(replace(simulation.configuration, device=DeviceChoice(device), learning_rate_gamma=0.9, shuffle=True))
 	simulation_json["retraining"] = {"start_date": "2024-07-02", "end_date": "2024-07-02",
 		"decision_minutes_before_close": 30, "every_buy_decisions": 1,
 		"model": training.pop("model"), "training": training}
@@ -78,24 +92,29 @@ def test_checkpoint_simulations_resume_and_match_uninterrupted_training(simulati
 		for child in checkpoints:
 			resolved = child.manifest.resolved_configuration
 			assert resolved["training_seed"] == training["seed"] + offset
-			assert (child.path / "artifacts" / "training.pt").is_file()
+			assert not list((child.path / "artifacts").iterdir())
+			assert not child.manifest.artifacts
+			assert child.manifest.results["predictions"] is None
 			payload = json.loads((child.path / "reports" / "simulation.json").read_text())
 			assert payload["complete"]
+			assert payload["replay"]["saved_scores"] is False
+			assert payload["training_runs"][0]["result"]["artifact"]["persisted"] is False
+			assert payload["training_runs"][0]["result"]["artifact"]["path"] is None
 		rows = group_rows(load_report(trial.path / "reports" / "group.json"))
 		assert [row["epochs"] for row in rows] == [2,4,5]
 	# A separate uninterrupted fit must reach exactly the same final weights.
 	assert cli.main(flags) == 0
 	capsys.readouterr()
-	model_paths = list(root.glob("*/trial1/artifacts/pre-evaluation.sgmodel"))
-	assert len(model_paths) == 1
-	full = load_artifact(model_paths[0])
-	resumed = load_artifact(trials[0].path / "epoch-5" / "artifacts" / "pre-evaluation.sgmodel")
-	assert resumed.metadata.training.completed_epochs == 5
-	assert full.artifact_id == resumed.artifact_id
-	assert all(torch.equal(value, resumed.model.state_dict()[name]) for name, value in full.model.state_dict().items())
+	assert not list(root.rglob("*.sgmodel")) and not list(root.rglob("*.pt"))
+	seed = training["seed"]
+	segmented = [entry for entry in captured[:6] if entry[0] == seed]
+	full = captured[-1]
+	assert [entry[1] for entry in segmented] == [2, 4, 5]
+	assert len({entry[2] for entry in segmented}) == 1
+	assert all(torch.equal(value, segmented[-1][3][name]) for name, value in full[3].items())
 
 
-def test_missing_checkpoint_does_not_restart_training(simulation, simulation_json, tmp_path, monkeypatch, capsys):
+def test_failed_resident_stop_does_not_restart_training(simulation, simulation_json, tmp_path, monkeypatch, capsys):
 	from stockguidance.simulation import score_source
 	monkeypatch.setattr(run_service, "_git_identity", lambda *args: {})
 	training = asdict(simulation.configuration)
@@ -107,7 +126,7 @@ def test_missing_checkpoint_does_not_restart_training(simulation, simulation_jso
 	train = score_source.train_from_history
 	attempts = []
 	def fail_second(request, *args):
-		attempts.append((request.configuration.epochs, request.resume_from))
+		attempts.append((request.configuration.epochs, request.session.completed_epochs, request.session.expected_epoch))
 		if request.configuration.epochs == 4:
 			raise RuntimeError("fixture training failure")
 		return train(request, *args)
@@ -117,7 +136,8 @@ def test_missing_checkpoint_does_not_restart_training(simulation, simulation_jso
 	report = json.loads(capsys.readouterr().out)
 	assert not report["complete"]
 	# The simulator may retry a failed forecast at later buy decisions.
-	assert list(dict.fromkeys(epoch for epoch, _ in attempts)) == [2,4,5]
-	assert attempts[0][1] is None
-	assert all(previous is not None for _, previous in attempts[1:])
-	assert not attempts[-1][1].exists()
+	assert list(dict.fromkeys(epoch for epoch, _, _ in attempts)) == [2,4,5]
+	assert attempts[0][1:] == (0, 0)
+	assert attempts[-1][1:] == (2, 4)
+	assert not list((tmp_path / "runs").rglob("*.sgmodel"))
+	assert not list((tmp_path / "runs").rglob("*.pt"))

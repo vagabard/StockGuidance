@@ -2,12 +2,14 @@ from dataclasses import asdict
 from pathlib import Path
 import sys
 
-from stockguidance.artifacts.contracts import ArtifactMetadata, ArtifactUniverse, ModelSemantics, TrainingProvenance
+from stockguidance.artifacts.contracts import ArtifactMetadata, ArtifactReference, ArtifactUniverse, ModelSemantics, TrainingProvenance
 from stockguidance.artifacts.exporting import export_artifact
 from stockguidance.datasets.training import TrainingDataset
 from stockguidance.datasets.prepared import ArrayTrainingDataset
 from stockguidance.models.factory import build_model
 from stockguidance.preprocessing import PreprocessingSpec, fit_training_preprocessing
+from stockguidance.training.session import TrainingSession
+from stockguidance.artifacts.loading import LoadedModel
 from stockguidance.training.resident import prepare_batch_sources
 from stockguidance.training.checkpoints import checkpoint_identity, resume_checkpoint, save_checkpoint
 from stockguidance.training.configuration import Precision, TrainingConfig
@@ -34,7 +36,7 @@ def semantics_identity(semantics: ModelSemantics) -> str:
 	return content_id({"features": features, "target": semantics.target.to_mapping(), "calendar_id": semantics.calendar_id, "calendar_version": semantics.calendar_version, "source": asdict(semantics.source)})
 
 
-def train_model(dataset: TrainingDataset | ArrayTrainingDataset, config: TrainingConfig, artifact_path: Path, *, evaluation: TrainingDataset | ArrayTrainingDataset | None = None, checkpoint_path: Path | None = None, resume_from: Path | None = None, universe: ArtifactUniverse | None = None) -> TrainingResult:
+def train_model(dataset: TrainingDataset | ArrayTrainingDataset, config: TrainingConfig, artifact_path: Path, *, evaluation: TrainingDataset | ArrayTrainingDataset | None = None, checkpoint_path: Path | None = None, resume_from: Path | None = None, universe: ArtifactUniverse | None = None, session: TrainingSession | None = None) -> TrainingResult:
 	if not isinstance(config, TrainingConfig) or not isinstance(artifact_path, Path):
 		raise ValueError("Training requires typed configuration and an explicit artifact path")
 	paths = tuple(path.resolve() for path in (artifact_path, checkpoint_path, resume_from) if path is not None)
@@ -57,19 +59,33 @@ def train_model(dataset: TrainingDataset | ArrayTrainingDataset, config: Trainin
 		raise ValueError("Artifact universe must match the exact model ticker order")
 
 	import torch
+	from torch.amp.grad_scaler import GradScaler
 
-	resources = resolve_resources(config)
-	torch.manual_seed(config.seed)
-	generator = torch.Generator().manual_seed(config.seed)
-	model = build_model(config.model, semantics.features).to(resources.device)
-	optimizer = create_optimizer(model, config, resources)
-	scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=config.learning_rate_gamma)
-	scaler = torch.amp.GradScaler("cuda", enabled=resources.precision is Precision.FP16)
+	if session is not None and (checkpoint_path is not None or resume_from is not None):
+		raise ValueError("Resident simulation training cannot use disk checkpoints")
+	if session is not None and session.failed:
+		raise ValueError("Resident training failed; start a fresh trial")
+	if session is not None and session.completed_epochs != session.expected_epoch:
+		raise ValueError("A preceding simulation training stop did not complete")
+	if session is not None and session.state:
+		resources, generator, model, optimizer, scheduler, scaler = (session.state[key] for key in ("resources", "generator", "model", "optimizer", "scheduler", "scaler"))
+	else:
+		resources = resolve_resources(config)
+		torch.manual_seed(config.seed)
+		generator = torch.Generator().manual_seed(config.seed)
+		model = build_model(config.model, semantics.features).to(resources.device)
+		optimizer = create_optimizer(model, config, resources)
+		scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=config.learning_rate_gamma)
+		scaler = GradScaler("cuda", enabled=resources.precision is Precision.FP16)
 	revision = dataset_revision(dataset)
 	checkpoint_v2 = any((semantics.features.version == "configured-features-v2", semantics.target.version != "raw_return-v1", config.model.implementation_version == "stockguidance-models-v2", config.loss.version != "mae-v1"))
 	identity = checkpoint_identity(config, revision, device=str(resources.device), precision=resources.precision.value, framework_version=str(torch.__version__), preprocessing_identity=None if dataset.preprocessing is None else dataset.preprocessing.identity, semantics_identity=semantics_identity(semantics) if checkpoint_v2 else None, universe_identity=None if not checkpoint_v2 or universe is None else content_id(universe.to_mapping()))
 	checkpoint_schema = "stockguidance-checkpoint-3" if checkpoint_v2 else "stockguidance-checkpoint-1" if dataset.preprocessing is None else "stockguidance-checkpoint-2"
-	if resume_from is None:
+	if session is not None and session.state:
+		if session.state["checkpoint_identity"] != identity:
+			raise ValueError("Resident training configuration or data is incompatible")
+		start_epoch = session.completed_epochs
+	elif resume_from is None:
 		start_epoch = 0
 	elif checkpoint_schema == "stockguidance-checkpoint-1":
 		start_epoch = resume_checkpoint(resume_from, identity, model, optimizer, scheduler, scaler, generator)
@@ -78,12 +94,17 @@ def train_model(dataset: TrainingDataset | ArrayTrainingDataset, config: Trainin
 	if start_epoch >= config.epochs:
 		raise ValueError("Resume requires a larger total epoch count than the checkpoint")
 	evaluation_dataset = None if evaluation is None else evaluation if dataset.preprocessing is None else evaluation.with_preprocessing(dataset.preprocessing)
-	with training_phase("batch data preparation"):
-		sources,batch_storage = prepare_batch_sources((dataset,) if evaluation_dataset is None else (dataset,evaluation_dataset),config,resources.device)
+	if session is not None and session.state:
+		sources, batch_storage = session.state["sources"], session.state["batch_storage"]
+	else:
+		with training_phase("batch data preparation"):
+			sources,batch_storage = prepare_batch_sources((dataset,) if evaluation_dataset is None else (dataset,evaluation_dataset),config,resources.device)
 	loader = sources[0].loader(generator,shuffle=config.shuffle)
 	metrics: list[EpochMetrics] = []
 	output_transform = None if dataset.preprocessing is None else dataset.preprocessing.output
 	print(f"Training started: {len(dataset.eligible)} samples, {len(semantics.features.ticker_ids)} tickers, {config.epochs} epochs, device={resources.device}", file=sys.stderr, flush=True)
+	if session is not None:
+		session.failed = True  # Partial optimizer updates cannot be retried as a clean stop.
 	for epoch in range(start_epoch + 1, config.epochs + 1):
 		epoch_result = fit_epoch_metrics(model, loader, optimizer, scaler, resources, config.loss, output_transform)
 		metrics.append(EpochMetrics(epoch, epoch_result.mae, float(optimizer.param_groups[0]["lr"]), epoch_result.objective_loss, epoch_result.rmse, epoch_result.pair_count, epoch_result.ordering_accuracy,epoch_result.timing))
@@ -116,9 +137,20 @@ def train_model(dataset: TrainingDataset | ArrayTrainingDataset, config: Trainin
 				save_checkpoint(checkpoint_path, identity, config.epochs, model, optimizer, scheduler, scaler, generator)
 			else:
 				save_checkpoint(checkpoint_path, identity, config.epochs, model, optimizer, scheduler, scaler, generator, schema=checkpoint_schema)
-	with training_phase("artifact export"):
-		model.float()
-		artifact = export_artifact(artifact_path, model, metadata)
+	loaded_model = None
+	if session is None:
+		with training_phase("artifact export"):
+			model.float()
+			artifact = export_artifact(artifact_path, model, metadata)
+	else:
+		# The opaque identifier identifies a trial/epoch, not a file on disk.
+		artifact = ArtifactReference(artifact_path, content_id({"session": session.identity, "epoch": config.epochs}))
+		loaded_model = LoadedModel(metadata, artifact.artifact_id, model)
+		session.failed = False
+		session.completed_epochs = config.epochs
+		session.state.update(resources=resources, generator=generator, model=model,
+			optimizer=optimizer, scheduler=scheduler, scaler=scaler,
+			checkpoint_identity=identity, sources=sources, batch_storage=batch_storage)
 	target_kind = getattr(dataset.eligible[0].target_specification, "kind", None)
 	raw_return_metrics_available = getattr(target_kind, "value", target_kind) == "raw_return"
 	return TrainingResult(
@@ -142,4 +174,6 @@ def train_model(dataset: TrainingDataset | ArrayTrainingDataset, config: Trainin
 		final_training_timing=training_metrics.timing,
 		evaluation_timing=None if evaluation_metrics is None else evaluation_metrics.timing,
 		batch_storage=batch_storage,
+		resident_model=loaded_model,
+		artifact_persisted=session is None,
 	)

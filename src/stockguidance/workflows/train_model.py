@@ -15,6 +15,7 @@ from stockguidance.market_data.availability import AvailabilityPolicy
 from stockguidance.market_data.publication import DailyPublicationPolicy
 from stockguidance.targets.specification import TargetSpec, TargetSpecification
 from stockguidance.training.configuration import TrainingConfig
+from stockguidance.training.session import TrainingSession
 from stockguidance.training.result import TrainingResult
 from stockguidance.training.service import train_model
 from stockguidance.training.diagnostics import training_phase
@@ -45,6 +46,7 @@ class HistoryTrainingRequest:
 	preprocessing: PreprocessingSpec = PreprocessingSpec()
 	channel_repository: FeatureChannelRepository | None = None
 	universe: ArtifactUniverse | None = None
+	session: TrainingSession | None = None
 
 	def __post_init__(self) -> None:
 		require_aware_datetime(self.training_cutoff, "training cutoff")
@@ -74,6 +76,14 @@ class HistoryTrainingRequest:
 
 
 def train_from_history(request: HistoryTrainingRequest, boundary: HistoryBoundary, calendar: SessionCalendar, publication: DailyPublicationPolicy, repository: CloseRepository) -> TrainingResult:
+	key = (request.decisions, request.training_cutoff, request.features, request.target,
+		request.evaluation_decisions, request.evaluation_cutoff, request.availability_policy,
+		request.data_snapshot, request.preprocessing, request.universe, boundary.source, calendar.version)
+	if request.session is not None and request.session.dataset is not None:
+		if key != request.session.request_key:
+			raise ValueError("Resident training history changed within a trial")
+		return train_model(request.session.dataset, request.configuration, request.artifact_path,
+			evaluation=request.session.evaluation, universe=request.session.universe, session=request.session)
 	if isinstance(repository, PreparedHistory):
 		from dataclasses import replace
 		from stockguidance.database.prepared_history import Timings
@@ -88,10 +98,14 @@ def train_from_history(request: HistoryTrainingRequest, boundary: HistoryBoundar
 		with timer.phase("preprocessing"):
 			array_dataset = array_dataset.with_preprocessing(fit_training_preprocessing(array_dataset, request.preprocessing))
 		universe = request.universe or ArtifactUniverse(repository.features.ticker_ids, tuple(repository.selection["ticker_labels"]), repository.selection["selection_mode"], getattr(repository,"revision"))
-		training = train_model(array_dataset, request.configuration, request.artifact_path, evaluation=array_evaluation, checkpoint_path=request.checkpoint_path, resume_from=request.resume_from, universe=universe)
+		if request.session is not None:
+			request.session.dataset, request.session.evaluation, request.session.universe = array_dataset, array_evaluation, universe
+			request.session.request_key = key
+		training = train_model(array_dataset, request.configuration, request.artifact_path, evaluation=array_evaluation, checkpoint_path=request.checkpoint_path, resume_from=request.resume_from, universe=universe, session=request.session)
 		timings = {**repository.timings, "case_phases":timer.values["phases"]}
-		with training_phase("data preparation report"):
-			atomic_write(request.artifact_path.with_suffix(".data.json"), encode_json({"schema":"prepared-data-report-1", "selection":repository.selection,"timings":timings}))
+		if request.session is None:
+			with training_phase("data preparation report"):
+				atomic_write(request.artifact_path.with_suffix(".data.json"), encode_json({"schema":"prepared-data-report-1", "selection":repository.selection,"timings":timings}))
 		return replace(training, data_preparation=timings)
 	dataset = build_training_dataset(request.decisions, request.training_cutoff, request.features, request.target, boundary, calendar, publication, repository, request.availability_policy, request.data_snapshot, request.channel_repository)
 	if not dataset.eligible:
@@ -104,4 +118,7 @@ def train_from_history(request: HistoryTrainingRequest, boundary: HistoryBoundar
 	if request.preprocessing != PreprocessingSpec():
 		dataset = dataset.with_preprocessing(fit_training_preprocessing(dataset, request.preprocessing))
 	evaluation = None if request.evaluation_cutoff is None else build_training_dataset(request.evaluation_decisions, request.evaluation_cutoff, request.features, request.target, boundary, calendar, publication, repository, request.availability_policy, request.data_snapshot, request.channel_repository)
-	return train_model(dataset, request.configuration, request.artifact_path, evaluation=evaluation, checkpoint_path=request.checkpoint_path, resume_from=request.resume_from, universe=request.universe)
+	if request.session is not None:
+		request.session.dataset, request.session.evaluation, request.session.universe = dataset, evaluation, request.universe
+		request.session.request_key = key
+	return train_model(dataset, request.configuration, request.artifact_path, evaluation=evaluation, checkpoint_path=request.checkpoint_path, resume_from=request.resume_from, universe=request.universe, session=request.session)

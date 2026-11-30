@@ -28,6 +28,28 @@ def make_run(root):
 	return service,handle
 
 
+def test_performance_reports_keep_portfolio_results_without_duplicating_replay_data(simulation, tmp_path):
+	from stockguidance.reporting.documents import load_report
+	from stockguidance.reporting.metrics import simulation_summary
+	result = simulation.run()
+	full_service, full_handle = make_run(tmp_path / "full")
+	compact_service, compact_handle = make_run(tmp_path / "compact")
+	full = p.persist_simulation_result(full_service, full_handle, result)
+	compact = p.persist_simulation_result(compact_service, compact_handle, result, performance_only=True)
+	for key in ("equity", "realized_trades", "spy_comparison", "initial_portfolio", "final_portfolio", "complete"):
+		assert compact[key] == full[key]
+	assert compact["execution_evidence"] == []
+	assert all(row["scores"] == [] for row in compact["decisions"])
+	assert compact["replay"]["saved_scores"] is False
+	full_summary = simulation_summary(load_report(full_handle.reports_directory / "simulation.json"))
+	compact_summary = simulation_summary(load_report(compact_handle.reports_directory / "simulation.json"))
+	assert replace(full_summary, report=compact_summary.report) == compact_summary
+	assert compact_service.read(compact_handle.run_id).results["predictions"] is None
+	with pytest.raises(ValueError, match="portfolio results only"):
+		p.replay_saved_simulation(compact_service, compact_handle.run_id, result.request,
+			simulation.samples.boundary, simulation.calendar)
+
+
 def test_local_model_integrity_and_missing_artifact_are_atomic(tmp_path):
 	service,handle = make_run(tmp_path/"runs")
 	model = handle.artifacts_directory/"model.sgmodel"

@@ -82,7 +82,7 @@ def _sections(result: SimulationResult, report: Mapping[str, object]) -> dict[st
 	}
 
 
-def persist_simulation_result(service: RunDirectoryService, handle: RunHandle, result: SimulationResult, *, artifact_ids: tuple[str, ...] = ()) -> dict[str, object]:
+def persist_simulation_result(service: RunDirectoryService, handle: RunHandle, result: SimulationResult, *, artifact_ids: tuple[str, ...] = (), performance_only: bool = False) -> dict[str, object]:
 	"""Write replay evidence first, then atomically finalize the manifest once."""
 	stage = "read_manifest"
 	files: list[tuple[str, str]] = []
@@ -93,22 +93,26 @@ def persist_simulation_result(service: RunDirectoryService, handle: RunHandle, r
 		if current.status is not RunStatus.RUNNING:
 			raise ValueError("Simulation persistence requires a running trial")
 		stage = "build_report"
-		report = simulation_payload(result, schema="stockguidance-simulation-2")
+		report = simulation_payload(result, schema="stockguidance-simulation-2", detailed=not performance_only)
 		stage = "write_report"
 		atomic_write(handle.reports_directory / "simulation.json", encode_json(report))
 		stage = "prepare_artifacts"
 		local_ids = set()
 		for index, (_, training) in enumerate(result.training_runs):
+			if not training.artifact_persisted:
+				continue
 			try:
 				relative = training.artifact.path.resolve().relative_to(handle.directory.resolve()).as_posix()
 			except ValueError:
 				continue
 			files.append((f"trained-model-{index}", relative))
 			local_ids.add(training.artifact.artifact_id)
-		external = tuple((f"model-{index}", identity) for index, identity in enumerate(dict.fromkeys((*artifact_ids, *(training.artifact.artifact_id for _, training in result.training_runs)))) if identity not in local_ids)
+		external = tuple((f"model-{index}", identity) for index, identity in enumerate(dict.fromkeys((*artifact_ids, *(training.artifact.artifact_id for _, training in result.training_runs if training.artifact_persisted)))) if identity not in local_ids)
 		stage = "build_manifest_sections"
 		resolved = dict(current.resolved_configuration or {}) | simulation_settings(result.request, result.score_policy.policy.value)
 		sections = _sections(result, report)
+		if performance_only:
+			sections["results"] = {key: value for key, value in sections["results"].items() if key not in ("predictions", "eligibility", "exclusions", "trades", "equity", "benchmarks")}
 		stage = "commit_manifest"
 		service.finalize_simulation(current, resolved_configuration=resolved, sections=sections, files=tuple(files),
 			external_models=external, successful=result.successful, complete=result.complete)
@@ -158,6 +162,9 @@ def replay_saved_simulation(
 		raise ValueError("Saved-score replay requires a simulation trial run")
 	report_path = service.handle(parent_run_id).reports_directory / "simulation.json"
 	report = mapping(json.loads(report_path.read_text(encoding="utf-8")))
+	replay = report.get("replay")
+	if isinstance(replay, dict) and replay.get("saved_scores") is False:
+		raise ValueError("This simulation retained portfolio results only; saved-score replay is unavailable")
 	updated = request
 	if top_k is not None or allocation_policy is not None:
 		updated = replace(updated, top_k=updated.top_k if top_k is None else top_k, allocation=replace(updated.allocation, policy=updated.allocation.policy if allocation_policy is None else allocation_policy))

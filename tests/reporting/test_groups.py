@@ -88,7 +88,12 @@ def test_epoch_chart_checkbox_adds_saved_benchmark_and_uses_only_checkpoint_tick
 			vega_lite_chart=lambda chart, **kwargs: charts.append(chart), caption=lambda value: None)
 		reports._show_epoch_chart(ui, None, "parent")
 		chart = charts[0]
-		assert chart["encoding"]["x"]["axis"]["values"] == [5, 12]
+		assert chart["layer"][0]["encoding"]["x"]["axis"]["values"] == [5, 12]
+		scale = chart["encoding"]["y"]["scale"]
+		low, high = scale["domain"]
+		assert (low + high) / 2 == 1000.0
+		assert low < 1000 < 1300 < high
+		assert scale["zero"] is False and scale["nice"] is False
 		points = chart["data"]["values"]
 		assert len(points) == (4 if checked else 2)
 		assert all(isinstance(point["Portfolio value ($)"], float) for point in points)

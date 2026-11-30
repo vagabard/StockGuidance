@@ -59,14 +59,23 @@ def _show_epoch_chart(st: Any, service: RunDirectoryService, run_id: str) -> Non
 			points.append({"Epoch": row["Epoch"], "Portfolio value ($)": row["S&P 500 buy-and-hold ($)"], "Series": f"S&P 500 buy-and-hold (SPY): {row['Training run']}"})
 	if show_spy and any("S&P 500 buy-and-hold ($)" not in row for row in rows):
 		st.info("S&P 500 buy-and-hold data is unavailable for some checkpoints.")
+	# Keep the starting value at the center, including when every result is
+	# above or below it. Recalculate from visible series when SPY is toggled.
+	radius = max(1.0, max(abs(float(str(point["Portfolio value ($)"])) - 1000.0) for point in points) * 1.1)
 	st.vega_lite_chart({
 		"data": {"values": points},
-		"mark": {"type": "line", "point": True},
+		"layer": [
+			{"mark": {"type": "line", "point": True}, "encoding": {
+				"x": {"field": "Epoch", "type": "quantitative", "axis": {"values": sorted({int(str(row["Epoch"])) for row in rows}), "format": "d"}},
+				"color": {"field": "Series", "type": "nominal"},
+				"tooltip": [{"field": "Epoch", "type": "quantitative", "format": "d"}, {"field": "Series", "type": "nominal"}, {"field": "Portfolio value ($)", "type": "quantitative", "format": "$,.2f"}],
+			}},
+			{"data": {"values": [{"Portfolio value ($)": 1000.0}]},
+			 "mark": {"type": "rule", "color": "#808080", "strokeDash": [5, 4]},
+			 "encoding": {"tooltip": {"value": "Starting portfolio value: $1,000"}}},
+		],
 		"encoding": {
-			"x": {"field": "Epoch", "type": "quantitative", "axis": {"values": sorted({int(str(row["Epoch"])) for row in rows}), "format": "d"}},
-			"y": {"field": "Portfolio value ($)", "type": "quantitative", "axis": {"format": "$,.2f"}},
-			"color": {"field": "Series", "type": "nominal"},
-			"tooltip": [{"field": "Epoch", "type": "quantitative", "format": "d"}, {"field": "Series", "type": "nominal"}, {"field": "Portfolio value ($)", "type": "quantitative", "format": "$,.2f"}],
+			"y": {"field": "Portfolio value ($)", "type": "quantitative", "axis": {"format": "$,.2f"}, "scale": {"zero": False, "nice": False, "domain": [1000.0 - radius, 1000.0 + radius]}},
 		},
 	}, use_container_width=True)
 	st.caption("Each point is a completed simulation's final portfolio value. S&P 500 values use the saved SPY benchmark with the same starting capital and simulation period.")

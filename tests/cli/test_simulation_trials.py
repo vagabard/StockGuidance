@@ -34,9 +34,8 @@ def test_seed_trials_train_independent_models_and_save_actual_seeds(simulation, 
 	assert {c.manifest.resolved_configuration["training_seed"] for c in children} == {training["seed"] + i for i in range(3)}
 	for child in children:
 		assert child.manifest.operation is RunOperation.TRIAL
-		assert service.validate(child.run_id).artifacts
-		assert any(child.path.joinpath("artifacts").glob("*.sgmodel"))
-		assert all(a.relative_path is not None for a in child.manifest.artifacts)
+		assert not service.validate(child.run_id).artifacts
+		assert not list(child.path.joinpath("artifacts").iterdir())
 	assert not (tmp_path / "unused").exists()
 	document = load_report(service.handle(report["run_id"]).reports_directory / "group.json")
 	assert document.kind is ReportKind.GROUP

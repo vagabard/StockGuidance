@@ -11,6 +11,7 @@ from stockguidance.runs.contracts import RunConfig, RunOperation
 from stockguidance.runs.groups import save_group
 from stockguidance.runs.service import RunDirectoryService, RunHandle
 from stockguidance.simulation.jobs import SimulationConfiguration
+from stockguidance.training.session import TrainingSession
 from stockguidance.simulation.options import SimulationOptions
 from stockguidance.simulation.persistence import persist_simulation_result
 from stockguidance.simulation.result import SimulationResult
@@ -84,18 +85,24 @@ def execute_simulation_trials(
 					raise ValueError("Epoch simulations require one fixed pre-evaluation training period")
 				checkpoints = epoch_checkpoints(configuration.retraining.configuration.epochs, options.simulate_every)
 				definitions_by_epoch: tuple[dict[str, object], ...] = tuple({"epochs": epoch, "checkpoint_index": index} for index, epoch in enumerate(checkpoints, 1))
+				session = TrainingSession()
 				def resolve_epoch(item: dict[str, object]) -> tuple[SimulationConfiguration, SimulationOptions]:
 					index = int(str(item["checkpoint_index"]))
-					path = handle.directory / f"epoch-{item['epochs']}" / "artifacts" / "training.pt"
-					previous = None if index == 1 else handle.directory / f"epoch-{checkpoints[index-2]}" / "artifacts" / "training.pt"
-					return configuration, replace(options, epochs=int(str(item["epochs"])), simulate_every=None, checkpoint_path=path, resume_from=previous)
+					session.expected_epoch = 0 if index == 1 else checkpoints[index-2]
+					return configuration, replace(options, epochs=int(str(item["epochs"])), simulate_every=None, checkpoint_path=None, resume_from=None, session=session)
 				checkpoint_results = execute_simulation_trials(service, handle, definitions_by_epoch, resolve_epoch)
 				results.extend(checkpoint_results.results)
 				save_group(service, parent)
 				continue
+			if options.session is None and options.model_policy.value in ("train_then_simulate", "chronological_retrain") and options.checkpoint_path is None and options.resume_from is None:
+				options = replace(options, session=TrainingSession())
 			result = _assemble_and_simulate(configuration, options)
 			ids = () if options.artifact_id is None else (options.artifact_id,)
-			persist_simulation_result(service, handle, result, artifact_ids=ids)
+			persist_simulation_result(service, handle, result, artifact_ids=ids, performance_only=options.session is not None)
+			# Saved results must not keep live GPU models alive after a trial ends.
+			result = replace(result,
+				training_runs=tuple((timing, replace(training, resident_model=None)) for timing, training in result.training_runs),
+				forecasts=tuple(replace(forecast, training=None if forecast.training is None else replace(forecast.training, resident_model=None)) for forecast in result.forecasts))
 			results.append(result)
 			print(f"[simulation trial] {'complete' if result.complete else 'incomplete' if result.successful else 'failed'}: {len(result.training_runs)} fit(s); report {handle.reports_directory / 'simulation.json'}", file=sys.stderr, flush=True)
 		except Exception as error:

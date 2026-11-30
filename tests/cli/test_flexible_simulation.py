@@ -44,7 +44,7 @@ def test_train_once_cli_reuses_recommendation_selection_and_fits_once(simulation
 	assert report["model_policy"] == "train_then_simulate"
 	assert len(report["training_runs"]) == 1
 	assert len(report["equity"]) == 5
-	assert len(list((tmp_path / "saved").glob("simulation-*/trial1/artifacts/pre-evaluation.sgmodel"))) == 1
+	assert not list((tmp_path / "saved").rglob("*.sgmodel"))
 
 
 @pytest.mark.parametrize("period", ["0d", "-5d", "1w", "2.5d", "five", "0"])

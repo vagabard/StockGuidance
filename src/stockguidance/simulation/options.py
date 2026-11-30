@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
+from stockguidance.training.session import TrainingSession
 from stockguidance.artifacts.contracts import ArtifactReference
 from stockguidance.recommendations.configuration import ArtifactKind
 from stockguidance.simulation.configuration import EvaluationPolicy
@@ -17,6 +18,7 @@ class SimulationOptions:
 	simulate_every: int | None = None
 	checkpoint_path: Path | None = None
 	resume_from: Path | None = None
+	session: TrainingSession | None = None
 
 	def __post_init__(self) -> None:
 		for value in (self.epochs, self.simulate_every):

@@ -32,7 +32,8 @@ def predict_sample(artifact: LoadedModel | LoadedEnsemble, sample: Sample) -> tu
 	with torch.inference_mode():
 		for member, weight in zip(members, weights):
 			member.model.eval()
-			outputs = member.model(inputs)
+			parameter = next(member.model.parameters())
+			outputs = member.model(inputs.to(device=parameter.device, dtype=parameter.dtype)).float().cpu()
 			if not isinstance(outputs, torch.Tensor) or outputs.shape != scores.shape or not torch.isfinite(outputs).all():
 				raise ValueError("Model emitted invalid inference outputs")
 			scores += weight * outputs

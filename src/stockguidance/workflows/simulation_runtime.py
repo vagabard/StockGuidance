@@ -74,8 +74,8 @@ def _score_source(arguments: SimulationOptions, configuration: SimulationConfigu
 	if settings is None or arguments.artifacts_directory is None:
 		raise ValueError("Training-based evaluation requires explicit historical training settings")
 	if policy is EvaluationPolicy.TRAIN_THEN_SIMULATE:
-		return TrainThenSimulateScores(PreEvaluationTraining(training_decisions, settings.configuration, arguments.artifacts_directory, arguments.checkpoint_path, arguments.resume_from), signals)
-	return ChronologicalModelScores(WalkForwardTraining(training_decisions, settings.configuration, arguments.artifacts_directory, settings.every_buy_decisions), signals)
+		return TrainThenSimulateScores(PreEvaluationTraining(training_decisions, settings.configuration, arguments.artifacts_directory, arguments.checkpoint_path, arguments.resume_from, arguments.session), signals)
+	return ChronologicalModelScores(WalkForwardTraining(training_decisions, settings.configuration, arguments.artifacts_directory, settings.every_buy_decisions, arguments.session is not None), signals)
 
 
 def _target_simulation(configuration: SimulationConfiguration, arguments: SimulationOptions, connect: WriteConnectionFactory, names: TableNames) -> SimulationResult:
@@ -99,11 +99,13 @@ def _target_simulation(configuration: SimulationConfiguration, arguments: Simula
 	all_decisions = tuple(sorted((*training_decisions, *evaluation_decisions), key=lambda item: item.entry_session.sequence))
 	scope = required_session_scope(calendar, all_decisions, configuration.features, request.target, include_labels=configuration.retraining is not None, extra_sessions=tuple(calendar.sessions(configuration.start, end)))
 	boundary = boundary_for_scope(source, calendar, scope, configuration.audit_cutoff)
-	history = configuration.prepared_history or load_prepared_history(source, connect, calendar, all_decisions, request.features, request.target,
+	history = configuration.prepared_history or (None if arguments.session is None else arguments.session.history) or load_prepared_history(source, connect, calendar, all_decisions, request.features, request.target,
 		label_decisions=tuple(d for d in all_decisions if d.exit_session.session_date <= end),
 		extra_sessions=tuple(calendar.sessions(configuration.start,end)),
 		transaction_sessions=tuple(d.previous_session for d in evaluation_decisions),table_names=names,options=configuration.data_loading,
 		preserve_universe=arguments.model_policy is EvaluationPolicy.FIXED)
+	if arguments.session is not None:
+		arguments.session.history = history
 	if history.features != configuration.features and arguments.model_policy is EvaluationPolicy.FIXED:
 		from stockguidance.database.prepared_history import PreparationRequired
 		raise PreparationRequired("The frozen model universe lacks required simulation history; prepare coverage for its tickers without changing the model universe")
