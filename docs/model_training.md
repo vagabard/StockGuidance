@@ -190,7 +190,7 @@ acceptance storage, not live provider access.
     "device": "cpu",
     "precision": "fp32",
     "seed": 17,
-    "shuffle": false,
+    "shuffle": true,
     "num_workers": 0,
     "pin_memory": false
   },
@@ -459,3 +459,32 @@ and no live data writes, provider requests or production training. CUDA and
 native MySQL deployment require separate operational verification. Torch may
 emit its original transformer nested-tensor optimization warnings; these do not
 change the architecture or indicate invalid predictions.
+
+Optional exponential recency weighting is configured inside `training`:
+
+```json
+"recency_weighting": true,
+"recency_decay": 0.94
+```
+
+Weighting is disabled by default. When enabled, each eligible session has weight
+`recency_decay ** age_in_trading_sessions`, relative to the newest eligible
+training session. Excluded sessions still count toward age; weekends do not.
+The decay must be finite and in `(0, 1]`. The default 0.94 follows the daily
+financial EWMA convention in the
+[RiskMetrics technical document](https://faculty.runi.ac.il/kobi/riskmgt/rmtd.pdf),
+giving a half-life of about 11.2 trading sessions. This is a starting point
+borrowed from volatility estimation, not an established optimum for prediction;
+tune it using chronological validation.
+
+Training implements these weights through sampling probabilities: each epoch
+draws the original number of eligible samples with replacement. This changes
+sample frequency with Adam, AdamW, and SGD, including batch size one, avoiding
+Adam's potential cancellation of scalar gradient rescaling. All loss objectives
+and both streaming and GPU-resident batches use the same sampling policy.
+Weighted sampling takes precedence over `shuffle`, including when it is false.
+Older samples can be omitted and recent samples repeated in an epoch. Epoch
+metrics describe these sampled batches; final training and held-out metrics
+visit every eligible sample once without weighting. Seed and checkpoint RNG
+state control reproducibility; changing enabled weighting or decay invalidates
+checkpoint compatibility.

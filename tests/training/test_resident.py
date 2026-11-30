@@ -74,7 +74,7 @@ def test_derived_features_are_built_once_and_reused(history,channels,signal,monk
 
 def test_shared_history_and_chronological_batches_use_same_storage_and_never_rebuild(history,monkeypatch):
 	training,evaluation = cases(history),cases(history,range(32,35))
-	config = TrainingConfig(batch_size=2)
+	config = TrainingConfig(batch_size=2,shuffle=False)
 	plans = (_plan(training),_plan(evaluation))
 	first,second = _build_resident_sources(plans,config,torch.device("cpu"))
 	assert first.inputs.untyped_storage().data_ptr() == second.inputs.untyped_storage().data_ptr()

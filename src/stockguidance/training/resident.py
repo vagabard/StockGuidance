@@ -10,7 +10,7 @@ from typing import Any, TYPE_CHECKING, cast
 from stockguidance.datasets.prepared import ArrayTrainingDataset
 from stockguidance.datasets.training import TrainingDataset
 from stockguidance.features.specification import channel_key
-from stockguidance.training.batches import make_loader
+from stockguidance.training.batches import make_loader, recency_sampler
 from stockguidance.training.configuration import BatchStorage, TrainingConfig
 
 if TYPE_CHECKING:
@@ -28,13 +28,13 @@ def _index_batch(indices: list[int]) -> list[int]:
 
 
 class SliceBatchLoader:
-	def __init__(self, inputs: Tensor, targets: Tensor, config: TrainingConfig, generator: torch.Generator, shuffle: bool) -> None:
+	def __init__(self, inputs: Tensor, targets: Tensor, config: TrainingConfig, generator: torch.Generator, shuffle: bool, sampler: Any = None) -> None:
 		from torch.utils.data import DataLoader, Dataset
-		self.inputs, self.targets, self.shuffle = inputs, targets, shuffle
+		self.inputs, self.targets, self.shuffle = inputs, targets, shuffle or sampler is not None
 		# Reuse DataLoader's sampler and iterator seed consumption exactly. This
 		# loader handles only small row indices; it never collates feature rows.
 		self.indices = DataLoader(cast("Dataset[int]",range(len(targets))),batch_size=config.batch_size,
-			shuffle=shuffle,generator=generator,num_workers=0,collate_fn=_index_batch)
+			shuffle=shuffle if sampler is None else False,sampler=sampler,generator=generator,num_workers=0,collate_fn=_index_batch)
 
 	def __iter__(self) -> Iterator[tuple[Tensor, Tensor]]:
 		import torch
@@ -55,10 +55,11 @@ class BatchSource:
 	inputs: Tensor | None = None
 	targets: Tensor | None = None
 
-	def loader(self, generator: torch.Generator, *, shuffle: bool) -> Iterable[tuple[Tensor, Tensor]]:
+	def loader(self, generator: torch.Generator, *, shuffle: bool, training: bool = False) -> Iterable[tuple[Tensor, Tensor]]:
 		if self.inputs is None or self.targets is None:
-			return make_loader(self.dataset,self.config,generator,shuffle=shuffle)
-		return SliceBatchLoader(self.inputs,self.targets,self.config,generator,shuffle)
+			return make_loader(self.dataset,self.config,generator,shuffle=shuffle,training=training)
+		sampler = recency_sampler(self.dataset,self.config,generator) if training and self.config.recency_weighting else None
+		return SliceBatchLoader(self.inputs,self.targets,self.config,generator,shuffle,sampler)
 
 
 @dataclass(frozen=True)
@@ -108,7 +109,7 @@ def _estimate(plans: tuple[_Plan,...], config: TrainingConfig) -> tuple[int,int]
 	# Shuffled batches gather rows on the GPU; chronological slices are views.
 	# The caller can still hold the previous gathered batch as the next one
 	# is produced, so reserve two batches plus the small GPU index tensor.
-	scratch = max((min(config.batch_size,len(p.dataset.eligible))*(2*(p.input_width+p.ticker_count)*4+8) for p in plans),default=0) if config.shuffle else 0
+	scratch = max((min(config.batch_size,len(p.dataset.eligible))*(2*(p.input_width+p.ticker_count)*4+8) for p in plans),default=0) if config.shuffle or config.recency_weighting else 0
 	return resident,scratch
 
 

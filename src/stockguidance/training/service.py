@@ -101,7 +101,7 @@ def train_model(dataset: TrainingDataset | ArrayTrainingDataset, config: Trainin
 	else:
 		with training_phase("batch data preparation"):
 			sources,batch_storage = prepare_batch_sources((dataset,) if evaluation_dataset is None else (dataset,evaluation_dataset),config,resources.device)
-	loader = sources[0].loader(generator,shuffle=config.shuffle)
+	loader = sources[0].loader(generator,shuffle=config.shuffle,training=True)
 	metrics: list[EpochMetrics] = []
 	output_transform = None if dataset.preprocessing is None else dataset.preprocessing.output
 	progress = "resumed" if start_epoch else "started"

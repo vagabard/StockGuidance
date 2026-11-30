@@ -24,6 +24,8 @@ def checkpoint_identity(config: TrainingConfig, revision: str, *, device: str, p
 	# Storage changes preserve sample order, numeric values, and RNG consumption.
 	# Keep existing checkpoint identities independent of the loading strategy.
 	del settings["batch_storage"], settings["gpu_data_max_bytes"]
+	if not config.recency_weighting:
+		del settings["recency_weighting"], settings["recency_decay"]
 	settings["model"] = config.model.to_mapping()
 	if config.loss.objective is LossObjective.MAE and config.loss.version == "mae-v1":
 		del settings["loss"]

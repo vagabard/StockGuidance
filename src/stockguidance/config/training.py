@@ -52,6 +52,7 @@ def decode_training_configuration(value: object, model: object) -> TrainingConfi
 		seed=integer(fields["seed"]), shuffle=boolean(fields["shuffle"]), num_workers=integer(fields["num_workers"]), pin_memory=boolean(fields["pin_memory"]),
 		batch_storage=BatchStorage(str(fields["batch_storage"])),
 		gpu_data_max_bytes=None if fields["gpu_data_max_bytes"] is None else integer(fields["gpu_data_max_bytes"]),
+		recency_weighting=boolean(fields["recency_weighting"]), recency_decay=number(fields["recency_decay"]),
 	)
 
 

@@ -16,6 +16,12 @@ from stockguidance.training.resources import resolve_resources
 from stockguidance.training.service import train_model
 
 
+@pytest.mark.parametrize("settings, expected", [({}, True), ({"shuffle": False}, False), ({"shuffle": True}, True)])
+def test_training_configuration_shuffle_default_and_overrides(settings, expected):
+	from stockguidance.config.training import decode_training_configuration
+	assert decode_training_configuration(settings, {}).shuffle is expected
+
+
 def test_training_uses_only_mature_close_targets_and_preserves_predictions(training, samples, tmp_path, monkeypatch):
 	dataset, evaluation, config = training
 	captured = []

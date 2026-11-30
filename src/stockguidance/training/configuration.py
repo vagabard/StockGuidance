@@ -76,13 +76,19 @@ class TrainingConfig:
 	device: DeviceChoice = DeviceChoice.AUTO
 	precision: Precision = Precision.FP32
 	seed: int = 0
-	shuffle: bool = False
+	shuffle: bool = True
 	num_workers: int = 0
 	pin_memory: bool = False
 	batch_storage: BatchStorage = BatchStorage.AUTO
 	gpu_data_max_bytes: int | None = None
+	recency_weighting: bool = False
+	recency_decay: float = 0.94
 
 	def __post_init__(self) -> None:
+		if type(self.recency_weighting) is not bool:
+			raise ValueError("Recency weighting must be boolean")
+		if isinstance(self.recency_decay, bool) or not isinstance(self.recency_decay, (int, float)) or not isfinite(self.recency_decay) or not 0 < self.recency_decay <= 1:
+			raise ValueError("Recency decay must be finite and in (0, 1]")
 		if not isinstance(self.model, ModelSpec):
 			raise ValueError("Training requires an explicit model specification")
 		if not isinstance(self.loss, LossSpec):

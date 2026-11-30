@@ -396,6 +396,7 @@ def test_independent_sweep_fits_every_date_range_and_architecture(prepared_store
 	paths = []
 	for trial in trials:
 		report = json.loads((trial.path / "reports/simulation.json").read_text())
+		assert trial.manifest.resolved_configuration["training_configuration"]["shuffle"] is True
 		assert len(report["training_runs"]) == 1 and len(report["equity"]) == 2
 		assert report["initial_portfolio"]["initial_capital"] == "1000.00"
 		assert not trial.manifest.artifacts
