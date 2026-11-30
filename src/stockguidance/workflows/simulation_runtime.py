@@ -1,4 +1,4 @@
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import date, timedelta
 
 from stockguidance.artifacts.contracts import ArtifactReference
@@ -32,7 +32,10 @@ from stockguidance.runs.contracts import RunConfig, RunOperation
 from stockguidance.runs.service import RunDirectoryService
 from stockguidance.targets.specification import TargetSpec
 from stockguidance.database.prepared_history import load_prepared_history
-from stockguidance.datasets.prepared import PreparedLiquidity
+from stockguidance.datasets.prepared import PreparedLiquidity, PreparedHistory
+from stockguidance.market_data.history import HistoryBoundary
+from stockguidance.simulation.market_benchmarks import SpyPrices
+from stockguidance.training.diagnostics import training_phase
 from stockguidance.market_data.availability import AvailabilityPolicy
 from stockguidance.database.spy_prices import load_spy_prices
 from stockguidance.workflows.simplified_readiness import (
@@ -78,8 +81,35 @@ def _score_source(arguments: SimulationOptions, configuration: SimulationConfigu
 	return ChronologicalModelScores(WalkForwardTraining(training_decisions, settings.configuration, arguments.artifacts_directory, settings.every_buy_decisions, arguments.session is not None), signals)
 
 
+@dataclass(frozen=True)
+class _PreparedSimulation:
+	request: SimulationRequest
+	boundary: HistoryBoundary
+	calendar: ExchangeCalendar
+	history: PreparedHistory
+	training_decisions: tuple[DecisionTiming, ...]
+	spy: SpyPrices
+
+
+def _simulate_prepared(context: _PreparedSimulation, configuration: SimulationConfiguration, arguments: SimulationOptions) -> SimulationResult:
+	request, history = context.request, context.history
+	signals = HistoricalSignals(context.boundary, context.calendar, configuration.publication, history, PreparedLiquidity(history), AvailabilityPolicy.CURRENT_PREPARED)
+	scores = _score_source(arguments, configuration, signals, context.training_decisions)
+	return replace(simulate(request, context.boundary, context.calendar, scores,
+		RepositoryExecutionPrices(context.boundary, history, configuration.audit_cutoff), spy_prices=context.spy),
+		data_preparation={"selection": history.selection, "timings": history.timings})
+
+
+def _simulation_key(configuration: SimulationConfiguration, arguments: SimulationOptions) -> object:
+	settings = configuration.retraining
+	if settings is not None:
+		settings = replace(settings, configuration=replace(settings.configuration, epochs=1))
+	return (replace(configuration, retraining=settings), arguments.model_policy, id(configuration.prepared_history))
+
+
 def _target_simulation(configuration: SimulationConfiguration, arguments: SimulationOptions, connect: WriteConnectionFactory, names: TableNames) -> SimulationResult:
-	source, names = source_from_database(configuration.source.database_config, configuration.source.data_root, connect, names)
+	with training_phase("simulation source validation"):
+		source, names = source_from_database(configuration.source.database_config, configuration.source.data_root, connect, names)
 	if source.identity != configuration.source.identity:
 		raise ValueError("Simulation source differs from the database-owned configuration")
 	if configuration.recommendation_setup is not None:
@@ -87,18 +117,27 @@ def _target_simulation(configuration: SimulationConfiguration, arguments: Simula
 		return simulate_recommendations(configuration,arguments,source,connect,names)
 	if (configuration.retraining is not None) != _training_policy(arguments.model_policy):
 		raise ValueError("Model policy and training configuration differ")
-	requested_start = configuration.start if configuration.retraining is None else min(configuration.start, configuration.retraining.start)
-	calendar = ExchangeCalendar(source.calendar_id, requested_start - timedelta(days=max(200,(getattr(configuration.features,"required_history_sessions",configuration.features.lookback_sessions)+2)*3,(len(configuration.target.baseline_offsets)+2)*3)), _calendar_end(configuration))
-	end = _resolved_end(configuration, calendar)
-	request = SimulationRequest(source.identity, configuration.features, configuration.target, AllocationSpec(configuration.allocation_policy, calendar.session(configuration.anchor_date)), configuration.start, end, configuration.initial_capital, configuration.decision_lead, configuration.eligibility, configuration.top_k, configuration.execution, configuration.availability_policy, configuration.data_snapshot)
-	evaluation_decisions = tuple(DecisionTiming(calendar.shift(session, -1), session, calendar.shift(session, 1), session.closes_at - configuration.decision_lead) for session in calendar.sessions(configuration.start, end))
-	training_decisions: tuple[DecisionTiming, ...] = ()
-	if configuration.retraining is not None:
-		settings = configuration.retraining
-		training_decisions = tuple(DecisionTiming(calendar.shift(session, -1), session, calendar.shift(session, 1), session.closes_at - settings.decision_lead) for session in calendar.sessions(settings.start, settings.end))
-	all_decisions = tuple(sorted((*training_decisions, *evaluation_decisions), key=lambda item: item.entry_session.sequence))
-	scope = required_session_scope(calendar, all_decisions, configuration.features, request.target, include_labels=configuration.retraining is not None, extra_sessions=tuple(calendar.sessions(configuration.start, end)))
-	boundary = boundary_for_scope(source, calendar, scope, configuration.audit_cutoff)
+	session = arguments.session
+	key = _simulation_key(configuration, arguments)
+	if session is not None and session.simulation_context is not None:
+		if session.simulation_key != key:
+			raise ValueError("Simulation settings changed within a resident trial")
+		with training_phase("reuse prepared simulation setup"):
+			context = session.simulation_context
+		return _simulate_prepared(context, configuration, arguments)
+	with training_phase("simulation calendar and scope"):
+		requested_start = configuration.start if configuration.retraining is None else min(configuration.start, configuration.retraining.start)
+		calendar = ExchangeCalendar(source.calendar_id, requested_start - timedelta(days=max(200,(getattr(configuration.features,"required_history_sessions",configuration.features.lookback_sessions)+2)*3,(len(configuration.target.baseline_offsets)+2)*3)), _calendar_end(configuration))
+		end = _resolved_end(configuration, calendar)
+		request = SimulationRequest(source.identity, configuration.features, configuration.target, AllocationSpec(configuration.allocation_policy, calendar.session(configuration.anchor_date)), configuration.start, end, configuration.initial_capital, configuration.decision_lead, configuration.eligibility, configuration.top_k, configuration.execution, configuration.availability_policy, configuration.data_snapshot)
+		evaluation_decisions = tuple(DecisionTiming(calendar.shift(session, -1), session, calendar.shift(session, 1), session.closes_at - configuration.decision_lead) for session in calendar.sessions(configuration.start, end))
+		training_decisions: tuple[DecisionTiming, ...] = ()
+		if configuration.retraining is not None:
+			settings = configuration.retraining
+			training_decisions = tuple(DecisionTiming(calendar.shift(session, -1), session, calendar.shift(session, 1), session.closes_at - settings.decision_lead) for session in calendar.sessions(settings.start, settings.end))
+		all_decisions = tuple(sorted((*training_decisions, *evaluation_decisions), key=lambda item: item.entry_session.sequence))
+		scope = required_session_scope(calendar, all_decisions, configuration.features, request.target, include_labels=configuration.retraining is not None, extra_sessions=tuple(calendar.sessions(configuration.start, end)))
+		boundary = boundary_for_scope(source, calendar, scope, configuration.audit_cutoff)
 	history = configuration.prepared_history or (None if arguments.session is None else arguments.session.history) or load_prepared_history(source, connect, calendar, all_decisions, request.features, request.target,
 		label_decisions=tuple(d for d in all_decisions if d.exit_session.session_date <= end),
 		extra_sessions=tuple(calendar.sessions(configuration.start,end)),
@@ -110,20 +149,22 @@ def _target_simulation(configuration: SimulationConfiguration, arguments: Simula
 		from stockguidance.database.prepared_history import PreparationRequired
 		raise PreparationRequired("The frozen model universe lacks required simulation history; prepare coverage for its tickers without changing the model universe")
 	request = replace(request, features=history.features, availability_policy=AvailabilityPolicy.CURRENT_PREPARED, data_snapshot=None)
-	closes = history
-	signals = HistoricalSignals(boundary, calendar, configuration.publication, closes, PreparedLiquidity(history), AvailabilityPolicy.CURRENT_PREPARED)
-	scores = _score_source(arguments, configuration, signals, training_decisions)
-	spy = load_spy_prices(source, connect, names, boundary, calendar, request.start, request.end, configuration.audit_cutoff, history=history)
-	return replace(simulate(request, boundary, calendar, scores, RepositoryExecutionPrices(boundary, closes, configuration.audit_cutoff), spy_prices=spy), data_preparation={"selection":history.selection,"timings":history.timings})
+	with training_phase("simulation SPY preparation"):
+		spy = load_spy_prices(source, connect, names, boundary, calendar, request.start, request.end, configuration.audit_cutoff, history=history)
+	context = _PreparedSimulation(request, boundary, calendar, history, training_decisions, spy)
+	if session is not None:
+		session.simulation_context, session.simulation_key = context, key
+	return _simulate_prepared(context, configuration, arguments)
 
 
 def _assemble_and_simulate(configuration: SimulationConfiguration, arguments: SimulationOptions) -> SimulationResult:
-	connect = MySQLConnectionFactory()
-	names = load_database_configuration(configuration.source.database_config).load_table_names()
-	try:
-		is_target = target_schema_state(connect, configuration.source.database_config, names) == "target"
-	except (RuntimeError, TypeError):
-		is_target = False
+	with training_phase("simulation database setup"):
+		connect = MySQLConnectionFactory()
+		names = load_database_configuration(configuration.source.database_config).load_table_names()
+		try:
+			is_target = target_schema_state(connect, configuration.source.database_config, names) == "target"
+		except (RuntimeError, TypeError):
+			is_target = False
 	if is_target:
 		return _target_simulation(configuration, arguments, connect, names)
 	if configuration.recommendation_setup is not None:

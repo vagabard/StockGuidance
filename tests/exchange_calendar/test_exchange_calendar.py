@@ -41,6 +41,22 @@ def test_session_ordinals_are_stable_across_loaded_ranges(calendar):
 		other_range.session(date(2023, 12, 29))
 
 
+def test_session_cache_avoids_backend_reads_and_preserves_validation(calendar, monkeypatch):
+	from dataclasses import replace
+	from types import SimpleNamespace
+	first = calendar.session(date(2024, 7, 3))
+	following = calendar.shift(first, 1)
+	def unexpected(*args):
+		pytest.fail("Cached sessions consulted the calendar backend")
+	monkeypatch.setattr(calendar, "_backend", SimpleNamespace(session_open=unexpected, session_close=unexpected))
+	assert calendar.session(first.session_date) is first
+	assert calendar.shift(first, 1) is following
+	with pytest.raises(ValueError, match="authoritative"):
+		calendar.shift(replace(first, closes_at=first.closes_at + timedelta(minutes=1)), 1)
+	with pytest.raises(ValueError, match="not a XNYS"):
+		calendar.session(date(2024, 7, 4))
+
+
 def test_explicit_entry_uses_injected_clock_and_calendar(calendar, clock):
 	timing = resolve_decision(calendar, date(2024, 7, 8), clock)
 	assert timing.previous_session.session_date == date(2024, 7, 5)

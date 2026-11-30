@@ -60,6 +60,7 @@ class ExchangeCalendar:
 		self._dates = tuple(labels)
 		self._origin = bisect_left(self._dates, epoch)
 		self._indices = {session_date: index for index, session_date in enumerate(self._dates)}
+		self._sessions: dict[date, TradingSession] = {}
 
 	def _check_bounds(self, session_date: date) -> None:
 		require_date(session_date, "session date")
@@ -70,11 +71,15 @@ class ExchangeCalendar:
 		self._check_bounds(session_date)
 		if session_date not in self._indices:
 			raise ValueError(f"{session_date.isoformat()} is not a {self.calendar_id} trading session")
-		return TradingSession(
+		if session_date in self._sessions:
+			return self._sessions[session_date]
+		session = TradingSession(
 			self.calendar_id, session_date, self._indices[session_date] - self._origin,
 			_timestamp(self._backend.session_open(session_date.isoformat())),
 			_timestamp(self._backend.session_close(session_date.isoformat())),
 		)
+		self._sessions[session_date] = session
+		return session
 
 	def sessions(self, start: date, end: date) -> tuple[TradingSession, ...]:
 		self._check_bounds(start)

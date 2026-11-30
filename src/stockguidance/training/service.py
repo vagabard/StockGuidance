@@ -42,7 +42,8 @@ def train_model(dataset: TrainingDataset | ArrayTrainingDataset, config: Trainin
 	paths = tuple(path.resolve() for path in (artifact_path, checkpoint_path, resume_from) if path is not None)
 	if any(path == paths[0] for path in paths[1:]):
 		raise ValueError("Inference artifact and resumable checkpoint paths must be separate")
-	semantics = validate_chronology(dataset, evaluation)
+	with training_phase("training chronology validation"):
+		semantics = validate_chronology(dataset, evaluation)
 	versioned = any((
 		semantics.features.version == "configured-features-v2",
 		semantics.target.version != "raw_return-v1",
@@ -68,7 +69,8 @@ def train_model(dataset: TrainingDataset | ArrayTrainingDataset, config: Trainin
 	if session is not None and session.completed_epochs != session.expected_epoch:
 		raise ValueError("A preceding simulation training stop did not complete")
 	if session is not None and session.state:
-		resources, generator, model, optimizer, scheduler, scaler = (session.state[key] for key in ("resources", "generator", "model", "optimizer", "scheduler", "scaler"))
+		with training_phase("reuse resident training state"):
+			resources, generator, model, optimizer, scheduler, scaler = (session.state[key] for key in ("resources", "generator", "model", "optimizer", "scheduler", "scaler"))
 	else:
 		resources = resolve_resources(config)
 		torch.manual_seed(config.seed)
@@ -102,7 +104,8 @@ def train_model(dataset: TrainingDataset | ArrayTrainingDataset, config: Trainin
 	loader = sources[0].loader(generator,shuffle=config.shuffle)
 	metrics: list[EpochMetrics] = []
 	output_transform = None if dataset.preprocessing is None else dataset.preprocessing.output
-	print(f"Training started: {len(dataset.eligible)} samples, {len(semantics.features.ticker_ids)} tickers, {config.epochs} epochs, device={resources.device}", file=sys.stderr, flush=True)
+	progress = "resumed" if start_epoch else "started"
+	print(f"Training {progress}: {len(dataset.eligible)} samples, {len(semantics.features.ticker_ids)} tickers, epochs {start_epoch + 1}-{config.epochs} (total {config.epochs}), device={resources.device}", file=sys.stderr, flush=True)
 	if session is not None:
 		session.failed = True  # Partial optimizer updates cannot be retried as a clean stop.
 	for epoch in range(start_epoch + 1, config.epochs + 1):

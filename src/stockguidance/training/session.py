@@ -17,3 +17,5 @@ class TrainingSession:
 	evaluation: Any = None
 	universe: Any = None
 	request_key: object = None
+	simulation_context: Any = None
+	simulation_key: object = None

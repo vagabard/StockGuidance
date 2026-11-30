@@ -17,6 +17,20 @@ from stockguidance.universe.endpoints import EndpointSelection
 
 
 @pytest.fixture
+def fitted_models(monkeypatch):
+	from stockguidance.simulation import score_source
+	train = score_source.train_from_history
+	models = {}
+	def capture(request, *args):
+		result = train(request, *args)
+		if result.resident_model is not None:
+			models[result.artifact.artifact_id] = result.resident_model
+		return result
+	monkeypatch.setattr(score_source, "train_from_history", capture)
+	return models
+
+
+@pytest.fixture
 def prepared_store(tmp_path):
 	source = SourceConfig(SourceIdentity("fixture", "daily", "us", "all", PriceAdjustment.UNADJUSTED), tmp_path/"data", tmp_path/"db.id")
 	db = FakeDatabase(tmp_path/"prepared.sqlite")
@@ -275,7 +289,8 @@ def test_default_batch_boundary_1001_tickers(prepared_store):
 	assert len([q for q in history.timings["queries"] if "close load batch" in q["name"]])==2
 
 
-def test_target_simulation_reuses_bulk_history_and_never_updates(prepared_store,tmp_path,monkeypatch):
+@pytest.mark.parametrize("resident", [False, True])
+def test_target_simulation_reuses_bulk_history_and_never_updates(prepared_store,tmp_path,monkeypatch,resident):
 	from decimal import Decimal
 	from stockguidance.database.table_names import load_table_names
 	from stockguidance.market_data.publication import DailyPublicationPolicy
@@ -286,19 +301,37 @@ def test_target_simulation_reuses_bulk_history_and_never_updates(prepared_store,
 	from stockguidance.simulation.configuration import EvaluationPolicy
 	from stockguidance.simulation.options import SimulationOptions
 	from stockguidance.training.configuration import TrainingConfig,DeviceChoice
+	from stockguidance.training.session import TrainingSession
 	from stockguidance.workflows import simulation_runtime as module
 	source,db,calendar,sessions,decisions,features = prepared_store
 	monkeypatch.setattr(module,"source_from_database",lambda *args:(source,load_table_names()))
 	configuration = SimulationConfiguration(source,features,sessions[5].session_date,sessions[7].session_date,AllocationPolicy.ALTERNATE_SESSIONS,sessions[5].session_date,Decimal("1000.00"),timedelta(minutes=30),DailyPublicationPolicy(timedelta(0),"fixture"),sessions[-1].closes_at,EligibilityPolicy(0),1,ExecutionPolicy(),WalkForwardConfiguration(sessions[3].session_date,sessions[3].session_date,timedelta(minutes=30),TrainingConfig(epochs=1,device=DeviceChoice.CPU),1))
-	result = module._target_simulation(configuration,SimulationOptions(EvaluationPolicy.TRAIN_THEN_SIMULATE,artifacts_directory=tmp_path/"models"),db,load_table_names())
+	session = TrainingSession() if resident else None
+	options = SimulationOptions(EvaluationPolicy.TRAIN_THEN_SIMULATE,artifacts_directory=tmp_path/"models",session=session)
+	result = module._target_simulation(configuration,options,db,load_table_names())
 	assert result.successful
 	assert result.forecasts and result.training_runs
 	assert result.data_preparation["selection"]["ticker_ids"] == [17,3,29]
 	assert all(sql.lstrip().split()[0] in {"SELECT","START"} for sql,_ in db.statements)
 	assert len([sql for sql,_ in db.statements if sql.startswith("SELECT date_id,ticker_id,close,")]) == 1
+	if session is not None:
+		context = session.simulation_context
+		model = session.state["model"]
+		queries = len(db.statements)
+		for name in ("ExchangeCalendar", "required_session_scope", "load_prepared_history", "load_spy_prices"):
+			monkeypatch.setattr(module, name, lambda *args, **kwargs: pytest.fail("Epoch stop repeated simulation preparation"))
+		session.expected_epoch = 1
+		continued = replace(configuration, retraining=replace(configuration.retraining,
+			configuration=replace(configuration.retraining.configuration, epochs=2)))
+		second = module._target_simulation(continued, options, db, load_table_names())
+		assert second.successful and second.training_runs[0][1].completed_epochs == 2
+		assert session.state["model"] is model and session.simulation_context is context
+		assert len(db.statements) == queries
+		with pytest.raises(ValueError, match="settings changed"):
+			module._target_simulation(replace(continued, top_k=2), options, db, load_table_names())
 
 
-def test_flexible_train_and_existing_model_simulations_use_database_selection(prepared_store, tmp_path, monkeypatch, capsys):
+def test_flexible_train_and_existing_model_simulations_use_database_selection(prepared_store, tmp_path, monkeypatch, capsys, fitted_models):
 	import json
 	from stockguidance.cli import simulate as cli
 	from stockguidance.database.table_names import load_table_names
@@ -316,7 +349,11 @@ def test_flexible_train_and_existing_model_simulations_use_database_selection(pr
 	assert fresh["features"]["ticker_ids"] == [3,17,29]
 	assert len(fresh["training_runs"]) == 1
 	assert [r["session"] for r in fresh["equity"]] == [f"2024-07-{d:02}" for d in (8,9,10,11,12)]
-	artifact = next((tmp_path / "saved").glob("simulation-*/trial1/artifacts/pre-evaluation.sgmodel"))
+	assert not list((tmp_path / "saved").rglob("*.sgmodel"))
+	from stockguidance.artifacts.exporting import export_artifact
+	model = next(iter(fitted_models.values()))
+	artifact = tmp_path / "standalone.sgmodel"
+	export_artifact(artifact, model.model, model.metadata)
 	# Training ends Friday July 5; omitting the start resumes Monday July 8.
 	assert cli.main(["--artifact", str(artifact), "--simulation-period", "5d", *common]) == 0
 	fixed = json.loads(capsys.readouterr().out)
@@ -332,7 +369,7 @@ def test_flexible_train_and_existing_model_simulations_use_database_selection(pr
 	assert missing["data_preparation"]["selection"]["coverage_gaps"]["close"] == [29]
 
 
-def test_independent_sweep_fits_every_date_range_and_architecture(prepared_store, tmp_path, monkeypatch):
+def test_independent_sweep_fits_every_date_range_and_architecture(prepared_store, tmp_path, monkeypatch, fitted_models):
 	import json
 	from pathlib import Path
 	from stockguidance.artifacts.loading import load_artifact
@@ -361,17 +398,18 @@ def test_independent_sweep_fits_every_date_range_and_architecture(prepared_store
 		report = json.loads((trial.path / "reports/simulation.json").read_text())
 		assert len(report["training_runs"]) == 1 and len(report["equity"]) == 2
 		assert report["initial_portfolio"]["initial_capital"] == "1000.00"
-		assert len(trial.manifest.artifacts) == 1
-		path = Path(report["training_runs"][0]["result"]["artifact"]["path"])
-		paths.append(path)
+		assert not trial.manifest.artifacts
+		artifact = report["training_runs"][0]["result"]["artifact"]
+		assert artifact["path"] is None and not artifact["persisted"]
+		paths.append(artifact["artifact_id"])
 		parameters = service.read(trial.manifest.parent_run_id).original_configuration
-		assert list(load_artifact(path).metadata.model.hidden_widths) == parameters["hidden_layers"]
+		assert list(fitted_models[artifact["artifact_id"]].metadata.model.hidden_widths) == parameters["hidden_layers"]
 		assert report["start_session"] == ("2024-07-09" if trial.manifest.original_configuration["training_end"] == "2024-07-08" else "2024-07-10")
 	assert len(set(paths)) == 8
 	assert all(sql.lstrip().split()[0] in {"SELECT", "START"} for sql,_ in db.statements)
 
 
-def test_sweep_selects_complete_training_and_simulation_universe_before_fitting(prepared_store, tmp_path, monkeypatch, capsys):
+def test_sweep_selects_complete_training_and_simulation_universe_before_fitting(prepared_store, tmp_path, monkeypatch, capsys, fitted_models):
 	import json
 	from pathlib import Path
 	from stockguidance.artifacts.loading import load_artifact
@@ -407,7 +445,7 @@ def test_sweep_selects_complete_training_and_simulation_universe_before_fitting(
 	assert selection["coverage_scope"] == "training_and_simulation"
 	assert selection["exclusions"]["close"] == [29]
 	assert selection["exclusions"]["transactions"] == [17]
-	model = load_artifact(Path(report["training_runs"][0]["result"]["artifact"]["path"]))
+	model = fitted_models[report["training_runs"][0]["result"]["artifact"]["artifact_id"]]
 	assert model.metadata.semantics.features.ticker_ids == (3,)
 	assert model.metadata.training.last_exit == date(2024,7,5)
 	assert len([sql for sql,_ in db.statements if sql.startswith("SELECT date_id,ticker_id,close,")]) == 1

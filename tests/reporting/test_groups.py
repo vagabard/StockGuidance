@@ -122,3 +122,37 @@ def test_gui_snapshot_reuses_compact_manifests_and_chart_never_opens_reports(sim
 	assert reports._epoch_rows(snapshot, parent.run_id)[0]["Epoch"] == 5
 	assert reports._epoch_rows(snapshot, parent.run_id)[0]["Final value ($)"] == 1000.0
 	assert not reads
+
+
+def test_epoch_summary_uses_parameter_labels_mean_and_sample_deviation():
+	rows = []
+	for group, duration, values in (("opaque-id-a", "183d", (990.0, 1010.0)), ("opaque-id-b", "2y", (1020.0, 1040.0))):
+		for epoch in (5, 10):
+			for index, value in enumerate(values):
+				rows.append({"Parameter group": group, "Parameters": {"training_range": duration, "hidden_layers": [64, 64]},
+					"Epoch": epoch, "Training run": f"{group}/trial{index}", "Final value ($)": value,
+					"Benchmark scenario": f"date{index}", "S&P 500 buy-and-hold ($)": 995.0 + index * 10})
+	points = reports._epoch_summary(rows, True)
+	assert len(points) == 6  # Two parameter combinations plus one shared benchmark, at two epochs.
+	strategies = [point for point in points if "SPY" not in point["Series"]]
+	assert {point["Series"] for point in strategies} == {"Training: 183d", "Training: 2y"}
+	assert all(point["Trials"] == 2 for point in strategies)
+	first = next(point for point in strategies if point["Series"] == "Training: 183d")
+	assert first["Portfolio value ($)"] == 1000
+	assert first["Lower"] == pytest.approx(1000 - 200 ** .5)
+	assert first["Upper"] == pytest.approx(1000 + 200 ** .5)
+	spy = [point for point in points if "SPY" in point["Series"]]
+	assert len(spy) == 2 and all(point["Trials"] == 2 for point in spy)
+	assert all(point["Portfolio value ($)"] == 1000 for point in spy)
+	with_duplicate = reports._epoch_summary([*rows, dict(rows[0])], True)
+	assert all(point["Portfolio value ($)"] == 1000 for point in with_duplicate if "SPY" in point["Series"])
+	assert len(reports._epoch_summary(rows, False)) == 4
+
+
+def test_epoch_summary_single_trial_has_zero_spread_and_layer_labels():
+	points = reports._epoch_summary([{"Parameter group": "opaque", "Parameters": {"hidden_layers": [256, 128]},
+		"Epoch": 50, "Final value ($)": 1015}], False)
+	assert "256" in points[0]["Series"] and "128" in points[0]["Series"]
+	assert "opaque" not in points[0]["Series"]
+	assert points[0]["Lower"] == points[0]["Upper"] == 1015
+	assert points[0]["Trials"] == 1

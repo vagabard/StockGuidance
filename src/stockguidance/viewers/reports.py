@@ -1,6 +1,8 @@
 from pathlib import Path
 from typing import Any
 from decimal import Decimal
+import json
+from statistics import mean, stdev
 
 from stockguidance.runs.contracts import RunManifest, ReportState
 
@@ -27,6 +29,14 @@ class _SummaryService(RunDirectoryService):
 		return self._manifests[run_id]
 
 
+def _parameter_group(service: RunDirectoryService, manifest: RunManifest) -> tuple[str, dict[str, object]]:
+	while manifest.parent_run_id is not None and manifest.operation is not RunOperation.SIMULATION:
+		manifest = service.read(manifest.parent_run_id)
+	parameters = {key: value for key, value in manifest.original_configuration.items()
+		if key not in ("dates_id", "settings", "shared_options", "checkpoint_index", "epochs", "date_trial", "seed_trial", "seed_offset", "sampled_end", "training_start", "training_end")}
+	return manifest.run_id, parameters
+
+
 def _epoch_rows(service: RunDirectoryService, run_id: str) -> list[dict[str, object]]:
 	"""Use persisted metrics without opening checkpoint reports or deriving curves."""
 	manifest = service.read(run_id)
@@ -37,13 +47,57 @@ def _epoch_rows(service: RunDirectoryService, run_id: str) -> list[dict[str, obj
 			return []
 		if manifest.status is not RunStatus.COMPLETED or manifest.report_state is ReportState.INCOMPLETE:
 			return []
-		row: dict[str, object] = {"Epoch": int(str(configuration["epochs"])),
+		group, parameters = _parameter_group(service, manifest)
+		row: dict[str, object] = {"Parameter group": group, "Parameters": parameters, "Epoch": int(str(configuration["epochs"])),
 			"Training run": manifest.parent_run_id or run_id,
 			"Final value ($)": float(str(metrics["final_equity"]))}
+		resolution = manifest.resolution
+		resolved = manifest.resolved_configuration or {}
+		row["Benchmark scenario"] = json.dumps({"start": resolution.get("start_session"),
+			"end": resolution.get("end_session"), "dates": resolved.get("dates"),
+			"capital": metrics.get("initial_capital"), "execution": resolved.get("execution"),
+			"source": manifest.identity.get("source")}, sort_keys=True, default=str)
 		if metrics.get("spy_complete") is True and metrics.get("spy_buy_and_hold_return") is not None:
 			row["S&P 500 buy-and-hold ($)"] = float(Decimal(str(metrics["initial_capital"])) * (1 + Decimal(str(metrics["spy_buy_and_hold_return"]))))
 		return [row]
 	return [row for child in service.children(run_id) if child.valid for row in _epoch_rows(service, child.run_id)]
+
+
+def _epoch_summary(rows: list[dict[str, Any]], show_spy: bool) -> list[dict[str, Any]]:
+	groups = {str(row.get("Parameter group", "portfolio")): row.get("Parameters", {}) for row in rows}
+	keys = sorted({key for parameters in groups.values() for key in parameters})
+	varying = [key for key in keys if len({json.dumps(parameters.get(key), sort_keys=True, default=str) for parameters in groups.values()}) > 1]
+	label_keys = varying or keys
+	labels = {}
+	for group, parameters in groups.items():
+		parts = []
+		for key in label_keys:
+			value = parameters.get(key, "unspecified")
+			if isinstance(value, (list, tuple)):
+				value = " × ".join(str(item) for item in value)
+			name = {"training_range": "Training", "hidden_layers": "Layers"}.get(key, key.replace("_", " ").capitalize())
+			parts.append(f"{name}: {value}")
+		labels[group] = " · ".join(parts) or "Portfolio"
+	buckets: dict[tuple[str, int], list[float]] = {}
+	benchmarks: dict[int, dict[str, float]] = {}
+	for row in rows:
+		epoch = int(row["Epoch"])
+		group = str(row.get("Parameter group", "portfolio"))
+		buckets.setdefault((group, epoch), []).append(float(row["Final value ($)"]))
+		if show_spy and "S&P 500 buy-and-hold ($)" in row:
+			scenario = str(row.get("Benchmark scenario", row.get("Training run", "benchmark")))
+			benchmarks.setdefault(epoch, {})[scenario] = float(row["S&P 500 buy-and-hold ($)"])
+	points = []
+	for (group, epoch), values in sorted(buckets.items()):
+		center = mean(values)
+		spread = stdev(values) if len(values) > 1 else 0.0
+		points.append({"Epoch": epoch, "Portfolio value ($)": center, "Lower": center - spread,
+			"Upper": center + spread, "Trials": len(values), "Series": labels[group]})
+	for epoch, scenarios in sorted(benchmarks.items()):
+		center = mean(scenarios.values())
+		points.append({"Epoch": epoch, "Portfolio value ($)": center, "Lower": center,
+			"Upper": center, "Trials": len(scenarios), "Series": "S&P 500 buy-and-hold (SPY)"})
+	return points
 
 
 def _show_epoch_chart(st: Any, service: RunDirectoryService, run_id: str) -> None:
@@ -52,24 +106,22 @@ def _show_epoch_chart(st: Any, service: RunDirectoryService, run_id: str) -> Non
 		return
 	st.subheader("Final simulation value by training epoch")
 	show_spy = st.checkbox("Show S&P 500 buy-and-hold (SPY)", value=False, key=f"epoch-spy-{run_id}")
-	points = []
-	for row in rows:
-		points.append({"Epoch": row["Epoch"], "Portfolio value ($)": row["Final value ($)"], "Series": row["Training run"]})
-		if show_spy and "S&P 500 buy-and-hold ($)" in row:
-			points.append({"Epoch": row["Epoch"], "Portfolio value ($)": row["S&P 500 buy-and-hold ($)"], "Series": f"S&P 500 buy-and-hold (SPY): {row['Training run']}"})
+	points = _epoch_summary(rows, show_spy)
 	if show_spy and any("S&P 500 buy-and-hold ($)" not in row for row in rows):
 		st.info("S&P 500 buy-and-hold data is unavailable for some checkpoints.")
-	# Keep the starting value at the center, including when every result is
-	# above or below it. Recalculate from visible series when SPY is toggled.
-	radius = max(1.0, max(abs(float(str(point["Portfolio value ($)"])) - 1000.0) for point in points) * 1.1)
+	radius = max(1.0, max(abs(point[bound] - 1000.0) for point in points for bound in ("Lower", "Upper")) * 1.1)
+	x = {"field": "Epoch", "type": "quantitative", "axis": {"values": sorted({int(str(row["Epoch"])) for row in rows}), "format": "d"}}
+	color = {"field": "Series", "type": "nominal", "legend": {"orient": "bottom", "labelLimit": 1000, "columns": 1, "title": "Parameters"}}
+	tooltip = [{"field": "Series", "type": "nominal"}, {"field": "Epoch", "type": "quantitative", "format": "d"},
+		{"field": "Portfolio value ($)", "type": "quantitative", "format": "$,.2f"},
+		{"field": "Lower", "type": "quantitative", "format": "$,.2f"},
+		{"field": "Upper", "type": "quantitative", "format": "$,.2f"}, {"field": "Trials", "type": "quantitative"}]
 	st.vega_lite_chart({
 		"data": {"values": points},
 		"layer": [
-			{"mark": {"type": "line", "point": True}, "encoding": {
-				"x": {"field": "Epoch", "type": "quantitative", "axis": {"values": sorted({int(str(row["Epoch"])) for row in rows}), "format": "d"}},
-				"color": {"field": "Series", "type": "nominal"},
-				"tooltip": [{"field": "Epoch", "type": "quantitative", "format": "d"}, {"field": "Series", "type": "nominal"}, {"field": "Portfolio value ($)", "type": "quantitative", "format": "$,.2f"}],
-			}},
+			{"mark": {"type": "line", "point": True}, "encoding": {"x": x, "color": color, "tooltip": tooltip}},
+			{"mark": {"type": "errorbar", "ticks": True}, "encoding": {
+				"x": x, "y": {"field": "Lower", "type": "quantitative"}, "y2": {"field": "Upper"}, "color": color, "tooltip": tooltip}},
 			{"data": {"values": [{"Portfolio value ($)": 1000.0}]},
 			 "mark": {"type": "rule", "color": "#808080", "strokeDash": [5, 4]},
 			 "encoding": {"tooltip": {"value": "Starting portfolio value: $1,000"}}},
@@ -78,7 +130,7 @@ def _show_epoch_chart(st: Any, service: RunDirectoryService, run_id: str) -> Non
 			"y": {"field": "Portfolio value ($)", "type": "quantitative", "axis": {"format": "$,.2f"}, "scale": {"zero": False, "nice": False, "domain": [1000.0 - radius, 1000.0 + radius]}},
 		},
 	}, use_container_width=True)
-	st.caption("Each point is a completed simulation's final portfolio value. S&P 500 values use the saved SPY benchmark with the same starting capital and simulation period.")
+	st.caption("Lines show the mean final value across completed trials for each parameter combination. Error bars show ±1 sample standard deviation (zero for a single trial); tooltips show trial counts. The single SPY line averages distinct evaluation scenarios, counting each scenario once across parameter combinations and seeds. The scale stays centered at $1,000.")
 
 
 def _show_performance(st: object, document: object) -> None:

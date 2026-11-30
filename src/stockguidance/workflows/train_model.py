@@ -82,8 +82,10 @@ def train_from_history(request: HistoryTrainingRequest, boundary: HistoryBoundar
 	if request.session is not None and request.session.dataset is not None:
 		if key != request.session.request_key:
 			raise ValueError("Resident training history changed within a trial")
-		return train_model(request.session.dataset, request.configuration, request.artifact_path,
-			evaluation=request.session.evaluation, universe=request.session.universe, session=request.session)
+		with training_phase("reuse prepared training cases"):
+			dataset, evaluation, universe = request.session.dataset, request.session.evaluation, request.session.universe
+		return train_model(dataset, request.configuration, request.artifact_path,
+			evaluation=evaluation, universe=universe, session=request.session)
 	if isinstance(repository, PreparedHistory):
 		from dataclasses import replace
 		from stockguidance.database.prepared_history import Timings
