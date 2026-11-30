@@ -54,5 +54,5 @@ def make_loader(dataset: TrainingDataset | ArrayTrainingDataset, config: Trainin
 	else:
 		features, targets = training_arrays(dataset)
 		tensors = cast("Dataset[tuple[Tensor, Tensor]]", TensorDataset(torch.from_numpy(features).float(), torch.from_numpy(targets).float()))
-	sampler = recency_sampler(dataset, config, generator) if training and config.recency_weighting else None
+	sampler = recency_sampler(dataset, config, generator) if training and config.recency_sampling else None
 	return DataLoader(tensors, batch_size=config.batch_size, shuffle=shuffle if sampler is None else False, sampler=sampler, num_workers=config.num_workers, pin_memory=config.pin_memory, generator=generator)

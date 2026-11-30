@@ -75,18 +75,19 @@ class TrainingConfig:
 	optimizer: OptimizerChoice = OptimizerChoice.ADAMW
 	device: DeviceChoice = DeviceChoice.AUTO
 	precision: Precision = Precision.FP32
-	seed: int = 0
+	seed: int | None = None
 	shuffle: bool = True
 	num_workers: int = 0
 	pin_memory: bool = False
 	batch_storage: BatchStorage = BatchStorage.AUTO
 	gpu_data_max_bytes: int | None = None
-	recency_weighting: bool = False
-	recency_decay: float = 0.94
+	recency_decay: float = 1.0
+
+	@property
+	def recency_sampling(self) -> bool:
+		return self.recency_decay < 1
 
 	def __post_init__(self) -> None:
-		if type(self.recency_weighting) is not bool:
-			raise ValueError("Recency weighting must be boolean")
 		if isinstance(self.recency_decay, bool) or not isinstance(self.recency_decay, (int, float)) or not isfinite(self.recency_decay) or not 0 < self.recency_decay <= 1:
 			raise ValueError("Recency decay must be finite and in (0, 1]")
 		if not isinstance(self.model, ModelSpec):
@@ -101,7 +102,7 @@ class TrainingConfig:
 				raise ValueError("Learning rate and decay must be finite and positive")
 		for value, enum_type, name in ((self.optimizer, OptimizerChoice, "optimizer"), (self.device, DeviceChoice, "device"), (self.precision, Precision, "precision")):
 			require_enum(value, enum_type, name)
-		if type(self.seed) is not int or not 0 <= self.seed < 2 ** 63 or type(self.num_workers) is not int or self.num_workers < 0:
+		if (self.seed is not None and (type(self.seed) is not int or not 0 <= self.seed < 2 ** 63)) or type(self.num_workers) is not int or self.num_workers < 0:
 			raise ValueError("Seed and worker count must be nonnegative supported integers")
 		if type(self.shuffle) is not bool or type(self.pin_memory) is not bool:
 			raise ValueError("Shuffle and pin-memory settings must be boolean")

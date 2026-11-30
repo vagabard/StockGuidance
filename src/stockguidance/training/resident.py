@@ -58,7 +58,7 @@ class BatchSource:
 	def loader(self, generator: torch.Generator, *, shuffle: bool, training: bool = False) -> Iterable[tuple[Tensor, Tensor]]:
 		if self.inputs is None or self.targets is None:
 			return make_loader(self.dataset,self.config,generator,shuffle=shuffle,training=training)
-		sampler = recency_sampler(self.dataset,self.config,generator) if training and self.config.recency_weighting else None
+		sampler = recency_sampler(self.dataset,self.config,generator) if training and self.config.recency_sampling else None
 		return SliceBatchLoader(self.inputs,self.targets,self.config,generator,shuffle,sampler)
 
 
@@ -109,7 +109,7 @@ def _estimate(plans: tuple[_Plan,...], config: TrainingConfig) -> tuple[int,int]
 	# Shuffled batches gather rows on the GPU; chronological slices are views.
 	# The caller can still hold the previous gathered batch as the next one
 	# is produced, so reserve two batches plus the small GPU index tensor.
-	scratch = max((min(config.batch_size,len(p.dataset.eligible))*(2*(p.input_width+p.ticker_count)*4+8) for p in plans),default=0) if config.shuffle or config.recency_weighting else 0
+	scratch = max((min(config.batch_size,len(p.dataset.eligible))*(2*(p.input_width+p.ticker_count)*4+8) for p in plans),default=0) if config.shuffle or config.recency_sampling else 0
 	return resident,scratch
 
 

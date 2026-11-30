@@ -10,11 +10,11 @@ from stockguidance.preprocessing import PreprocessingSpec, fit_training_preproce
 from stockguidance.training.service import train_model
 
 
-@pytest.mark.parametrize("recency_weighting", [False, True])
-def test_resume_restores_optimizer_scheduler_and_random_state(training, samples, tmp_path, recency_weighting):
+@pytest.mark.parametrize("recency_decay", [1.0, .94])
+def test_resume_restores_optimizer_scheduler_and_random_state(training, samples, tmp_path, recency_decay):
 	dataset, evaluation, config = training
 	dataset = build_training_dataset(tuple(samples.decision(day) for day in (5, 8, 9)), datetime(2024, 7, 11, 19, tzinfo=timezone.utc), samples.specification, samples.target, samples.boundary, samples.calendar, samples.publication, samples.repository)
-	config = replace(config, epochs=4, shuffle=True, learning_rate_gamma=0.8, recency_weighting=recency_weighting)
+	config = replace(config, epochs=4, shuffle=True, learning_rate_gamma=0.8, recency_decay=recency_decay)
 	full = train_model(dataset, config, tmp_path / "full")
 	first = train_model(dataset, replace(config, epochs=2), tmp_path / "first", checkpoint_path=tmp_path / "checkpoint")
 	resumed = train_model(dataset, config, tmp_path / "resumed", resume_from=tmp_path / "checkpoint")

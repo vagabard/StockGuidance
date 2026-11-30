@@ -7,6 +7,7 @@ from typing import cast
 from stockguidance.training.jobs import execute_job, load_job
 from stockguidance.reporting.training import training_payload
 from stockguidance.database.prepared_history import PreparationRequired
+from stockguidance.cli.training_options import recency_arguments
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -17,6 +18,7 @@ def build_parser() -> argparse.ArgumentParser:
 	parser.add_argument("--checkpoint", type=Path, help="Separate resumable training state destination")
 	parser.add_argument("--resume", type=Path, help="Explicit compatible checkpoint; epochs is the new total")
 	parser.add_argument("--epochs", type=int, help="Total training epochs; overrides the configuration")
+	recency_arguments(parser)
 	return parser
 
 
@@ -34,6 +36,8 @@ def main(argv: list[str] | None = None) -> int:
 		job = load_job(arguments.config)
 		if arguments.epochs is not None:
 			job = replace(job, configuration=replace(job.configuration, epochs=arguments.epochs))
+		if arguments.recency_decay is not None:
+			job = replace(job, configuration=replace(job.configuration, recency_decay=arguments.recency_decay))
 	except Exception:
 		print(json.dumps({"successful": False, "failure": "invalid_training_configuration"}))
 		return 2

@@ -202,7 +202,7 @@ def test_gpu_training_reuses_cache_for_epochs_and_final_evaluations(history,tmp_
 @pytest.mark.skipif(not torch.cuda.is_available(),reason="CUDA required for storage parity and resume")
 def test_gpu_storage_preserves_training_results_and_checkpoint_resume(history,tmp_path):
 	dataset = cases(history)
-	config = TrainingConfig(model=ModelSpec(hidden_widths=(4,)),device=DeviceChoice.CUDA,batch_storage=BatchStorage.GPU,epochs=4,batch_size=2,shuffle=True,learning_rate=0.001)
+	config = TrainingConfig(model=ModelSpec(hidden_widths=(4,)),device=DeviceChoice.CUDA,batch_storage=BatchStorage.GPU,epochs=4,batch_size=2,shuffle=True,learning_rate=0.001,seed=0)
 	full = train_model(dataset,config,tmp_path/"full.sgmodel")
 	streamed = train_model(dataset,replace(config,batch_storage=BatchStorage.STREAMING),tmp_path/"streamed.sgmodel")
 	train_model(dataset,replace(config,epochs=2),tmp_path/"first.sgmodel",checkpoint_path=tmp_path/"checkpoint.pt")
@@ -223,7 +223,7 @@ def test_simulation_session_keeps_gpu_model_optimizer_and_batches(history, tmp_p
 	from stockguidance.training.session import TrainingSession
 	dataset = cases(history)
 	config = TrainingConfig(model=ModelSpec(hidden_widths=(4,)), device=DeviceChoice.CUDA,
-		batch_storage=BatchStorage.GPU, epochs=4, batch_size=2, shuffle=True, learning_rate=0.001)
+		batch_storage=BatchStorage.GPU, epochs=4, batch_size=2, shuffle=True, learning_rate=0.001, seed=0)
 	full = train_model(dataset, config, tmp_path / "full.sgmodel")
 	prepare = service.prepare_batch_sources
 	calls = []

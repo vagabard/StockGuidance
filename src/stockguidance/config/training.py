@@ -49,10 +49,10 @@ def decode_training_configuration(value: object, model: object) -> TrainingConfi
 		epochs=integer(fields["epochs"]), batch_size=integer(fields["batch_size"]),
 		learning_rate=number(fields["learning_rate"]), learning_rate_gamma=number(fields["learning_rate_gamma"]),
 		optimizer=OptimizerChoice(str(fields["optimizer"])), device=DeviceChoice(str(fields["device"])), precision=Precision(str(fields["precision"])),
-		seed=integer(fields["seed"]), shuffle=boolean(fields["shuffle"]), num_workers=integer(fields["num_workers"]), pin_memory=boolean(fields["pin_memory"]),
+		seed=None if fields["seed"] is None else integer(fields["seed"]), shuffle=boolean(fields["shuffle"]), num_workers=integer(fields["num_workers"]), pin_memory=boolean(fields["pin_memory"]),
 		batch_storage=BatchStorage(str(fields["batch_storage"])),
 		gpu_data_max_bytes=None if fields["gpu_data_max_bytes"] is None else integer(fields["gpu_data_max_bytes"]),
-		recency_weighting=boolean(fields["recency_weighting"]), recency_decay=number(fields["recency_decay"]),
+		recency_decay=number(fields["recency_decay"]),
 	)
 
 

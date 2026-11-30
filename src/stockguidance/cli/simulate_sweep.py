@@ -61,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
 		trim_dollar_volume_percent=args.trim_dollar_volume_percent, volume_sample_sessions=args.volume_sample_sessions,
 		minimum_transactions=args.minimum_transactions, capital=args.capital, top_k=args.top_k,
 		fee_per_fill=args.fee_per_fill, allocation_policy=args.allocation_policy, runs_root=args.runs_root,
-		epochs=args.epochs, simulate_every=args.simulate_every)
+		epochs=args.epochs, simulate_every=args.simulate_every, recency_decay=args.recency_decay)
 	try:
 		result = run_sweep(SweepOptions(args.dates_file, tuple(args.training_ranges), tuple(args.hidden_layers), shared,
 			args.date_start, args.date_end, args.datetrials, args.seed, args.calendar, args.output_directory, args.plan_only, args.seedtrials))

@@ -1,5 +1,6 @@
 from dataclasses import dataclass, replace
 from datetime import date, datetime
+from secrets import randbits
 
 from stockguidance.calendar.decisions import DecisionTiming
 from stockguidance.calendar.protocols import SessionCalendar
@@ -99,6 +100,8 @@ class SignalComparison:
 
 
 def compare_signal_modes(request: SimulationRequest, boundary: HistoryBoundary, calendar: SessionCalendar, signals: HistoricalSignals, prices: ExecutionPriceSource, plan: WalkForwardTraining) -> SignalComparison:
+	if plan.configuration.seed is None:
+		plan = replace(plan, configuration=replace(plan.configuration, seed=randbits(63)))
 	if signals.boundary != boundary or signals.calendar is not calendar or request.source != boundary.source:
 		raise ValueError("Comparison source, history and calendar must be identical")
 	if not isinstance(request.features, FeatureSpec):
@@ -114,4 +117,5 @@ def compare_signal_modes(request: SimulationRequest, boundary: HistoryBoundary, 
 		score_sources.append(scores)
 	training_exclusions = tuple(dict.fromkeys(item for trainer in trainers for item in trainer.exclusions))
 	decision_exclusions = tuple(dict.fromkeys(item for scores in score_sources for item in scores.exclusions))
+	assert plan.configuration.seed is not None
 	return SignalComparison(results[0], results[1], training_exclusions, decision_exclusions, plan.configuration.seed, plan.configuration.epochs, plan.every_buy_decisions)

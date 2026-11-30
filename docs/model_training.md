@@ -463,14 +463,21 @@ change the architecture or indicate invalid predictions.
 Optional exponential recency weighting is configured inside `training`:
 
 ```json
-"recency_weighting": true,
 "recency_decay": 0.94
 ```
+
+The `train_model`, `simulate_trading`, and `simulate_sweep` commands also accept
+`--recency-decay 0.94`, overriding the JSON setting. A value below `1` enables
+recency weighting. Omit the setting everywhere or set it to `1` to disable it.
+Omitting the CLI argument preserves the JSON value; use `--recency-decay 1` to
+disable weighting from JSON. Disabled weighting uses ordinary unweighted sampling,
+including the configured shuffle behavior and random-generator consumption.
 
 Weighting is disabled by default. When enabled, each eligible session has weight
 `recency_decay ** age_in_trading_sessions`, relative to the newest eligible
 training session. Excluded sessions still count toward age; weekends do not.
-The decay must be finite and in `(0, 1]`. The default 0.94 follows the daily
+The decay must be finite and in `(0, 1]` and defaults to `1`. A suggested value
+when enabling weighting is `0.94`, following the daily
 financial EWMA convention in the
 [RiskMetrics technical document](https://faculty.runi.ac.il/kobi/riskmgt/rmtd.pdf),
 giving a half-life of about 11.2 trading sessions. This is a starting point
@@ -488,3 +495,12 @@ metrics describe these sampled batches; final training and held-out metrics
 visit every eligible sample once without weighting. Seed and checkpoint RNG
 state control reproducibility; changing enabled weighting or decay invalidates
 checkpoint compatibility.
+
+Omitting `training.seed` (or setting it to `null`) selects a random seed for each
+fresh training run. The chosen integer is printed and saved as `seed` in the
+training report, in the artifact's training provenance, and in checkpoints.
+Set `training.seed` to that integer to reproduce the run with the same data,
+settings, and execution environment. Explicit seeds, including zero, remain
+deterministic. Checkpoint resumes and continued resident sessions reuse their
+original seed. For older checkpoints without a recorded seed, provide the
+original seed explicitly when resuming.

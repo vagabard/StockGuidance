@@ -80,3 +80,4 @@ class TrainingResult:
 	batch_storage: dict[str,object] | None = None
 	resident_model: LoadedModel | None = field(default=None, repr=False, compare=False)
 	artifact_persisted: bool = True
+	seed: int | None = None

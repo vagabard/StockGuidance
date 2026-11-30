@@ -10,6 +10,7 @@ from stockguidance.reporting.simulation import render_simulation, simulation_pay
 from stockguidance.simulation.configuration import EvaluationPolicy
 from stockguidance.database.prepared_history import PreparationRequired
 from stockguidance.recommendations.resolution import RecommendationDateError
+from stockguidance.cli.training_options import recency_arguments
 
 
 def session_period(value: str) -> int:
@@ -26,6 +27,7 @@ def hidden_layers(value: str) -> tuple[int, ...]:
 
 
 def epoch_arguments(parser: argparse.ArgumentParser) -> None:
+	recency_arguments(parser)
 	parser.add_argument("--epochs", type=int, help="Total training epochs; overrides the configuration")
 	parser.add_argument("--simulate-every", type=int, help="Simulate after this many additional epochs, resuming training through --epochs (train_then_simulate only)")
 
@@ -34,6 +36,8 @@ def validate_epochs(parser: argparse.ArgumentParser, arguments: argparse.Namespa
 	if any(value is not None and value < 1 for value in (arguments.epochs, arguments.simulate_every)):
 		parser.error("--epochs and --simulate-every must be positive")
 	policy = getattr(arguments, "model_policy", "train_then_simulate")
+	if policy == "fixed" and arguments.recency_decay is not None:
+		parser.error("Recency options require training")
 	if arguments.epochs is not None and policy == "fixed":
 		parser.error("--epochs requires training")
 	if arguments.simulate_every is not None and policy != "train_then_simulate":

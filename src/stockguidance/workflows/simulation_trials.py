@@ -2,6 +2,7 @@
 
 from dataclasses import asdict, dataclass, replace
 import sys
+from secrets import randbits
 from typing import Callable
 
 from stockguidance.database.prepared_history import PreparationRequired
@@ -23,7 +24,7 @@ class SimulationTrialsResult:
 	results: tuple[SimulationResult, ...]
 
 
-def trial_configuration(configuration: SimulationConfiguration, seed_offset: int, epochs: int | None = None) -> SimulationConfiguration:
+def trial_configuration(configuration: SimulationConfiguration, seed_offset: int, epochs: int | None = None, *, recency_decay: float | None = None) -> SimulationConfiguration:
 	settings = configuration.retraining
 	if settings is None:
 		if seed_offset:
@@ -39,7 +40,10 @@ def trial_configuration(configuration: SimulationConfiguration, seed_offset: int
 		training = decode_training_configuration(
 			overrides.get("training", base.get("training", defaults)),
 			overrides.get("model", base.get("model", model)))
-	training = replace(training, seed=training.seed + seed_offset, epochs=training.epochs if epochs is None else epochs)
+	seed = randbits(63) if training.seed is None else training.seed
+	training = replace(training, seed=(seed + seed_offset) % (2 ** 63), epochs=training.epochs if epochs is None else epochs)
+	if recency_decay is not None:
+		training = replace(training, recency_decay=recency_decay)
 	if base is not None:
 		values = asdict(training)
 		model = values.pop("model")
@@ -73,7 +77,7 @@ def execute_simulation_trials(
 		service.start(handle.run_id)
 		try:
 			configuration, options = resolve(definition)
-			configuration = trial_configuration(configuration, int(str(definition.get("seed_offset", 0))), options.epochs)
+			configuration = trial_configuration(configuration, int(str(definition.get("seed_offset", 0))), options.epochs, recency_decay=options.recency_decay)
 			if options.artifacts_directory is not None:
 				options = replace(options, artifacts_directory=handle.artifacts_directory)
 			configuration = replace(configuration, runs_root=service.runs_root)

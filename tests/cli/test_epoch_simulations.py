@@ -60,6 +60,8 @@ def test_resident_simulations_match_uninterrupted_training_without_artifacts(sim
 	train = score_source.train_from_history
 	captured = []
 	def capture(request, *args):
+		assert request.configuration.recency_sampling is True
+		assert request.configuration.recency_decay == .95
 		result = train(request, *args)
 		assert next(result.resident_model.model.parameters()).device.type == device
 		def check_device(model, inputs):
@@ -78,7 +80,7 @@ def test_resident_simulations_match_uninterrupted_training_without_artifacts(sim
 	path = tmp_path / "simulation.json"
 	path.write_text(json.dumps(simulation_json), encoding="utf-8")
 	root = tmp_path / "runs"
-	flags = ["--config", str(path), "--epochs", "5", "--runs-root", str(root)]
+	flags = ["--config", str(path), "--epochs", "5", "--runs-root", str(root), "--recency-decay", ".95"]
 	assert cli.main([*flags, "--simulate-every", "2", "--seedtrials", "2"]) == 0
 	report = json.loads(capsys.readouterr().out)
 	assert report["complete"]

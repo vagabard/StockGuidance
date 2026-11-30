@@ -24,8 +24,8 @@ def checkpoint_identity(config: TrainingConfig, revision: str, *, device: str, p
 	# Storage changes preserve sample order, numeric values, and RNG consumption.
 	# Keep existing checkpoint identities independent of the loading strategy.
 	del settings["batch_storage"], settings["gpu_data_max_bytes"]
-	if not config.recency_weighting:
-		del settings["recency_weighting"], settings["recency_decay"]
+	if not config.recency_sampling:
+		del settings["recency_decay"]
 	settings["model"] = config.model.to_mapping()
 	if config.loss.objective is LossObjective.MAE and config.loss.version == "mae-v1":
 		del settings["loss"]
@@ -49,6 +49,7 @@ def save_checkpoint(path: Path, identity: str, epoch: int, model: nn.Module, opt
 		raise ValueError("Unsupported checkpoint schema")
 	state = {"schema": schema, "identity": identity, "epoch": epoch, "model": validated_state(model.state_dict(), model), "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(), "scaler": scaler.state_dict(), "rng": torch.get_rng_state(), "loader_rng": generator.get_state(), "cuda_rng": torch.cuda.get_rng_state_all() if next(model.parameters()).device.type == "cuda" else []}
 	output = BytesIO()
+	state["seed"] = generator.initial_seed()
 	torch.save(state, output)
 	atomic_write(path, output.getvalue())
 
@@ -57,6 +58,7 @@ def resume_checkpoint(path: Path, identity: str, model: nn.Module, optimizer: Op
 	import torch
 
 	state = mapping(torch.load(path, map_location="cpu", weights_only=True))
+	state.pop("seed", None)
 	if set(state) != {"schema", "identity", "epoch", "model", "optimizer", "scheduler", "scaler", "rng", "loader_rng", "cuda_rng"} or state["schema"] != schema or state["identity"] != identity or type(state["epoch"]) is not int or state["epoch"] <= 0:
 		raise ValueError("Checkpoint configuration or dataset is incompatible")
 	model.load_state_dict(validated_state(state["model"], model), strict=True)

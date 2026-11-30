@@ -1,4 +1,5 @@
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from secrets import randbits
 from pathlib import Path
 import sys
 
@@ -61,6 +62,19 @@ def train_model(dataset: TrainingDataset | ArrayTrainingDataset, config: Trainin
 
 	import torch
 	from torch.amp.grad_scaler import GradScaler
+
+	if config.seed is None:
+		if session is not None and session.state:
+			seed = session.state["seed"]
+		elif resume_from is not None:
+			seed = torch.load(resume_from, map_location="cpu", weights_only=True).get("seed")
+			if type(seed) is not int or not 0 <= seed < 2 ** 63:
+				raise ValueError("Checkpoint has no recorded seed; supply the original seed explicitly")
+		else:
+			seed = randbits(63)
+		config = replace(config, seed=seed)
+	assert config.seed is not None
+	print(f"Training seed: {config.seed}", file=sys.stderr, flush=True)
 
 	if session is not None and (checkpoint_path is not None or resume_from is not None):
 		raise ValueError("Resident simulation training cannot use disk checkpoints")
@@ -151,7 +165,7 @@ def train_model(dataset: TrainingDataset | ArrayTrainingDataset, config: Trainin
 		loaded_model = LoadedModel(metadata, artifact.artifact_id, model)
 		session.failed = False
 		session.completed_epochs = config.epochs
-		session.state.update(resources=resources, generator=generator, model=model,
+		session.state.update(seed=config.seed, resources=resources, generator=generator, model=model,
 			optimizer=optimizer, scheduler=scheduler, scaler=scaler,
 			checkpoint_identity=identity, sources=sources, batch_storage=batch_storage)
 	target_kind = getattr(dataset.eligible[0].target_specification, "kind", None)
@@ -179,4 +193,5 @@ def train_model(dataset: TrainingDataset | ArrayTrainingDataset, config: Trainin
 		batch_storage=batch_storage,
 		resident_model=loaded_model,
 		artifact_persisted=session is None,
+		seed=config.seed,
 	)

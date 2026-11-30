@@ -19,6 +19,7 @@ class SimulationOptions:
 	checkpoint_path: Path | None = None
 	resume_from: Path | None = None
 	session: TrainingSession | None = None
+	recency_decay: float | None = None
 
 	def __post_init__(self) -> None:
 		for value in (self.epochs, self.simulate_every):
