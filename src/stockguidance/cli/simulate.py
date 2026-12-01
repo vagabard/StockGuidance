@@ -61,7 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
 	parser.add_argument("--data-root", type=Path)
 	parser.add_argument("--runs-root", type=Path)
 	parser.add_argument("--datetrials", type=int, help="Sample this many distinct historical dates; default use the requested dates once")
-	parser.add_argument("--seedtrials", type=int, default=1, help="Train with this many consecutive seeds per date; default 1")
+	parser.add_argument("--ensemble-size", type=int, default=1, help="Train this many ensemble members per date; also simulate score-sum and rank-sum; default 1")
 	parser.add_argument("--dates-file", type=Path, help="Reuse/save sampled dates; default inside the simulation run")
 	parser.add_argument("--date-start", help="Inclusive historical sampling window start; default -1y")
 	parser.add_argument("--date-end", help="Inclusive historical sampling window end; default today")
@@ -87,8 +87,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 		if values[index] in ("--start-date", "--end-date", "--date-start", "--date-end") and re.fullmatch(r"-\d+[yd]", values[index+1]):
 			values[index:index+2] = [f"{values[index]}={values[index+1]}"]
 	arguments = parser.parse_args(values)
-	if arguments.datetrials is not None and arguments.datetrials < 1 or arguments.seedtrials < 1:
-		parser.error("--datetrials and --seedtrials must be positive")
+	if arguments.datetrials is not None and arguments.datetrials < 1 or arguments.ensemble_size < 1:
+		parser.error("--datetrials and --ensemble-size must be positive")
 	if (arguments.date_start is not None or arguments.date_end is not None or arguments.seed is not None) and arguments.datetrials is None and arguments.dates_file is None:
 		parser.error("Date sampling options require --datetrials or --dates-file")
 	arguments.flexible = arguments.config is None or any(getattr(arguments, name) is not None for name in (
@@ -104,8 +104,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 	if arguments.model_policy is None:
 		arguments.model_policy = "fixed" if arguments.artifact is not None else "train_then_simulate"
 	validate_epochs(parser, arguments)
-	if arguments.model_policy == "fixed" and arguments.seedtrials > 1:
-		parser.error("--seedtrials greater than 1 requires training; a fixed artifact has a fixed seed")
+	if arguments.model_policy == "fixed" and arguments.ensemble_size > 1:
+		parser.error("--ensemble-size greater than 1 requires training; a fixed artifact has a fixed seed")
 	if arguments.flexible:
 		if arguments.config is None and arguments.start_date is None and arguments.artifact is None:
 			parser.error("Provide --start-date for training or --artifact for an existing model")
@@ -146,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
 		message = "Invalid simulation configuration; entry_open requires its explicit opening feature" if "entry_open" in str(error) else "Invalid simulation configuration"
 		print(json.dumps({"successful": False, "stage": "request", "message": message}))
 		return 2
-	explicit_trials = arguments.datetrials is not None or arguments.dates_file is not None or arguments.seedtrials > 1 or arguments.simulate_every is not None
+	explicit_trials = arguments.datetrials is not None or arguments.dates_file is not None or arguments.ensemble_size > 1 or arguments.simulate_every is not None
 	if explicit_trials:
 		print(json.dumps(experiment.report, sort_keys=True, allow_nan=False))
 		return 0 if experiment.report["complete"] else 2 if experiment.report["successful"] else 1

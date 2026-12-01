@@ -82,8 +82,11 @@ class HistoricalSignals:
 			raise DecisionUnavailable("Required close history or full-universe opening inputs are unavailable at the historical decision")
 		query = CloseQuery(SessionQuery(self.boundary, (timing.previous_session,), self.availability_policy.query_as_of(timing.decision_cutoff, self.data_snapshot)), request.features.ticker_ids)
 		eligibility = assess_eligibility(request.features.ticker_ids, request.eligibility, timing, self.eligibility.read(query), self.availability_policy, self.publication)
-		if any(item.state is EligibilityState.UNAVAILABLE for item in eligibility):
+		sparse = request.features.missing_history.value == "zero_fill"
+		if not sparse and any(item.state is EligibilityState.UNAVAILABLE for item in eligibility):
 			raise DecisionUnavailable("Required previous-session liquidity is unavailable at the historical decision")
+		if sparse and not any(item.state is EligibilityState.ELIGIBLE for item in eligibility):
+			raise DecisionUnavailable("No ticker has available previous-session liquidity meeting the transaction minimum")
 		prediction = predict_ranking(artifact, sample, eligibility, request.top_k)
 		return DecisionForecast(artifact.artifact_id, sample, prediction, training)
 

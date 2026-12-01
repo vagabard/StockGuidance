@@ -40,13 +40,15 @@ def test_sweep_plan_includes_each_epoch_without_loading_database(tmp_path, monke
 	monkeypatch.setattr(sweep, "resolve_simulation", lambda *args: pytest.fail("Plan must not load the database"))
 	report = sweep.run_sweep(sweep.SweepOptions(None, ("1y",),
 		simulation=SimulationSetup(epochs=125, simulate_every=50),
-		date_start="2024-07-02", date_end="2024-07-03", datetrials=2, seedtrials=2,
+		date_start="2024-07-02", date_end="2024-07-03", datetrials=2, ensemble_size=2,
 		output_directory=tmp_path / "plan", plan_only=True))
 	assert report["epoch_checkpoints"] == [50,100,125]
-	assert report["total_trials"] == 4 and report["total_simulations"] == 12
+	assert report["total_trials"] == 4 and report["total_simulations"] == 24
 	service = RunDirectoryService(tmp_path)
 	parameter_set = service.children("plan")[0]
 	for trial in service.children(parameter_set.run_id):
+		if "ensemble_method" in trial.manifest.original_configuration:
+			continue
 		checkpoints = service.children(trial.run_id)
 		assert {child.path.name for child in checkpoints} == {"epoch-50", "epoch-100", "epoch-125"}
 		assert sorted(child.manifest.original_configuration["epochs"] for child in checkpoints) == [50,100,125]
@@ -81,11 +83,11 @@ def test_resident_simulations_match_uninterrupted_training_without_artifacts(sim
 	path.write_text(json.dumps(simulation_json), encoding="utf-8")
 	root = tmp_path / "runs"
 	flags = ["--config", str(path), "--epochs", "5", "--runs-root", str(root), "--recency-decay", ".95"]
-	assert cli.main([*flags, "--simulate-every", "2", "--seedtrials", "2"]) == 0
+	assert cli.main([*flags, "--simulate-every", "2", "--ensemble-size", "2"]) == 0
 	report = json.loads(capsys.readouterr().out)
 	assert report["complete"]
 	service = RunDirectoryService(root)
-	trials = service.children(report["run_id"])
+	trials = [c for c in service.children(report["run_id"]) if "ensemble_method" not in c.manifest.original_configuration]
 	assert len(trials) == 2
 	for offset, trial in enumerate(trials):
 		checkpoints = service.children(trial.run_id)

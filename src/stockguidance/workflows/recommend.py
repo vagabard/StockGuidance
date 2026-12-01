@@ -126,7 +126,7 @@ def _recommend(job: RecommendationJob, boundary: HistoryBoundary, calendar: Sess
 			raise ValueError("Unavailable inference sample")
 		query = CloseQuery(SessionQuery(boundary, (request.timing.previous_session,), request.timing.decision_cutoff), job.features.ticker_ids)
 		eligibility = assess_eligibility(job.features.ticker_ids, job.eligibility, request.timing, services.eligibility.read(query), job.availability_policy, job.publication)
-		if any(item.state is EligibilityState.UNAVAILABLE for item in eligibility):
+		if job.features.missing_history.value != "zero_fill" and any(item.state is EligibilityState.UNAVAILABLE for item in eligibility):
 			raise _failure(WorkflowStage.VALIDATION, FailureCode.NOT_READY, "Required previous-session transaction counts are unavailable by the decision cutoff")
 		if not any(item.state is EligibilityState.ELIGIBLE for item in eligibility) and not job.permits_empty_selection:
 			raise _failure(WorkflowStage.VALIDATION, FailureCode.NOT_READY, "No ticker satisfies the required previous-session transaction minimum")

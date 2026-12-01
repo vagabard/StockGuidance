@@ -19,7 +19,7 @@ from stockguidance.training.diagnostics import training_phase
 from stockguidance.training.engine import evaluate_metrics, fit_epoch_metrics
 from stockguidance.training.resources import create_optimizer, resolve_resources
 from stockguidance.training.result import EpochMetrics, EvaluationKind, ExcludedSample, TrainingResult
-from stockguidance.training.timing import print_loop_timing
+from stockguidance.training.timing import print_loop_timing, sum_loop_timings
 from stockguidance.market_data.identity import content_id
 
 
@@ -122,13 +122,21 @@ def train_model(dataset: TrainingDataset | ArrayTrainingDataset, config: Trainin
 	print(f"Training {progress}: {len(dataset.eligible)} samples, {len(semantics.features.ticker_ids)} tickers, epochs {start_epoch + 1}-{config.epochs} (total {config.epochs}), device={resources.device}", file=sys.stderr, flush=True)
 	if session is not None:
 		session.failed = True  # Partial optimizer updates cannot be retried as a clean stop.
+	progress_results = []
+	progress_start = start_epoch + 1
 	for epoch in range(start_epoch + 1, config.epochs + 1):
 		epoch_result = fit_epoch_metrics(model, loader, optimizer, scaler, resources, config.loss, output_transform)
 		metrics.append(EpochMetrics(epoch, epoch_result.mae, float(optimizer.param_groups[0]["lr"]), epoch_result.objective_loss, epoch_result.rmse, epoch_result.pair_count, epoch_result.ordering_accuracy,epoch_result.timing))
 		scheduler.step()
-		print_loop_timing(f"epoch {epoch}/{config.epochs}",epoch_result.timing)
-		if epoch == start_epoch + 1 or epoch % 10 == 0 or epoch == config.epochs:
-			print(f"Training epoch {epoch}/{config.epochs}: MAE={epoch_result.mae:.8g}", file=sys.stderr, flush=True)
+		progress_results.append(epoch_result)
+		if len(progress_results) == 10 or epoch == config.epochs:
+			label = f"epochs {progress_start}-{epoch}/{config.epochs}"
+			count = sum(result.value_count for result in progress_results)
+			mae = sum(result.mae * result.value_count for result in progress_results) / count
+			print(f"Training {label}: MAE={mae:.8g}", file=sys.stderr, flush=True)
+			print_loop_timing(label, sum_loop_timings([result.timing for result in progress_results if result.timing is not None]))
+			progress_results.clear()
+			progress_start = epoch + 1
 	evaluation_generator = torch.Generator().manual_seed(config.seed)
 	with training_phase("final training evaluation"):
 		training_metrics = evaluate_metrics(model, sources[0].loader(evaluation_generator,shuffle=False), resources, config.loss, output_transform)

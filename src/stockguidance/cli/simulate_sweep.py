@@ -18,7 +18,7 @@ def build_parser() -> argparse.ArgumentParser:
 	parser.add_argument("--training-ranges", nargs="+", type=training_range, required=True, help="Calendar lookbacks, e.g. 183d 1y 2y")
 	parser.add_argument("--hidden-layers", nargs="+", type=hidden_layers, default=[(64,64)], help="Architectures to cross with all dates and ranges, e.g. 64,64 128,128,64 128,256")
 	parser.add_argument("--datetrials", type=int, help="Distinct random training end dates; default 1, or reuse the dates file")
-	parser.add_argument("--seedtrials", type=int, default=1, help="Training seeds per date; default 1")
+	parser.add_argument("--ensemble-size", type=int, default=1, help="Ensemble members per date; default 1")
 	parser.add_argument("--date-start", help="Inclusive sampling window start, e.g. 2023-01-01 or -3y; default -1y when generating")
 	parser.add_argument("--date-end", help="Inclusive sampling window end; default today when generating")
 	parser.add_argument("--seed", type=int, help="Random date selection seed; default 31 when generating")
@@ -49,8 +49,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 			values[index:index+2] = [f"{values[index]}={values[index+1]}"]
 	args = parser.parse_args(values)
 	validate_epochs(parser, args)
-	if args.datetrials is not None and args.datetrials < 1 or args.seedtrials < 1:
-		parser.error("--datetrials and --seedtrials must be positive")
+	if args.datetrials is not None and args.datetrials < 1 or args.ensemble_size < 1:
+		parser.error("--datetrials and --ensemble-size must be positive")
 	return args
 
 
@@ -64,7 +64,7 @@ def main(argv: list[str] | None = None) -> int:
 		epochs=args.epochs, simulate_every=args.simulate_every, recency_decay=args.recency_decay)
 	try:
 		result = run_sweep(SweepOptions(args.dates_file, tuple(args.training_ranges), tuple(args.hidden_layers), shared,
-			args.date_start, args.date_end, args.datetrials, args.seed, args.calendar, args.output_directory, args.plan_only, args.seedtrials))
+			args.date_start, args.date_end, args.datetrials, args.seed, args.calendar, args.output_directory, args.plan_only, args.ensemble_size))
 		print(json.dumps(result, sort_keys=True, allow_nan=False))
 		return 0 if args.plan_only or result["complete"] else 1
 	except ValueError as error:

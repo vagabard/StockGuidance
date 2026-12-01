@@ -68,7 +68,7 @@ def run_simulation_experiment(arguments: Any) -> SimulationTrialsResult:
 			write_json(parent.directory / "dates.json", dates)
 		definitions = tuple({"date_trial": index, "seed_trial": offset + 1, "seed_offset": offset,
 			"sampled_end": end} for index, end in enumerate([None] if dates is None else dates["end_dates"], 1)
-			for offset in range(arguments.seedtrials))
+			for offset in range(arguments.ensemble_size))
 		def resolve(definition: dict[str, object]) -> tuple[SimulationConfiguration, SimulationOptions]:
 			values = Namespace(**vars(arguments))
 			if values.config is not None:

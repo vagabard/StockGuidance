@@ -15,6 +15,8 @@ Each run has a collision-free directory containing:
 ```text
 <runs-root>/<run-id>/
   manifest.json
+  manifest.listing.json  # disposable GUI listing cache
+  manifest.summary.json  # disposable GUI metadata cache
   artifacts/
   checkpoints/
   reports/
@@ -45,6 +47,15 @@ sanitized at creation; credential-shaped fields are replaced with
 `[REDACTED]`. Resolved settings are a separate field and may be added while a
 run is pending or running. No unrelated dirty-tree files or credential file
 contents are copied into a manifest.
+
+The reports GUI reads compact listing caches for discovery and loads configuration
+and chart metadata from summary caches when a run is selected. These files omit
+detailed prediction and trading histories. They are written with new manifests;
+older runs build them on first inspection. File size and nanosecond modification
+time tie each cache to its authoritative manifest. Missing, corrupt, or stale
+caches are rebuilt automatically. Full report inspection and validation still
+read the original manifest. Caches may be deleted without losing run results;
+read-only directories work without persistent caching.
 
 The manifest reserves identity, resolution, universe, specifications,
 provenance, artifact, prediction, eligibility, exclusion, metric, report,

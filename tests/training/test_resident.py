@@ -138,6 +138,7 @@ def test_auto_oom_falls_back_and_forced_gpu_fails(history,monkeypatch):
 	def out_of_memory(*args):
 		raise torch.OutOfMemoryError("fixture resident allocation failed")
 	monkeypatch.setattr(module,"_build_resident_sources",out_of_memory)
+	monkeypatch.setattr(module,"_build_chunked_sources",lambda *args: None)
 	_,report = prepare_batch_sources((cases(history),),TrainingConfig(),torch.device("cuda"))
 	assert cleared == [True] and report["selected"] == "streaming"
 	with pytest.raises(torch.OutOfMemoryError):
@@ -266,3 +267,183 @@ def test_sparse_transformed_targets_never_unmask_missing_closes(history, kind):
 	batch.loss.backward()
 	assert batch.value_count == 1
 	assert (outputs.grad[:,1:] == 0).all()
+
+
+def test_auto_reclaims_previous_fit_cuda_cache_before_falling_back(history, monkeypatch):
+	from stockguidance.training import resident as module
+	dataset = cases(history)
+	calls = []
+	free = iter(((4, 1024**3), (1024**3, 1024**3)))
+	monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: next(free))
+	monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append("reclaim"))
+	monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+	def build(plans, config, device):
+		calls.append("upload")
+		return (module.BatchSource(dataset, config, "materialized_cases"),)
+	monkeypatch.setattr(module, "_build_resident_sources", build)
+	_, report = prepare_batch_sources((dataset,), TrainingConfig(), torch.device("cuda"))
+	assert calls == ["reclaim", "upload"]
+	assert report["selected"] == "gpu"
+	assert report["free_bytes_before_cache_release"] == 4
+	assert report["free_bytes"] == 1024**3
+
+
+@pytest.mark.parametrize("shuffle,decay", [(False,1.0),(True,1.0),(False,0.8)])
+@pytest.mark.parametrize("capacity", [1,3,6])
+def test_chunked_batches_preserve_sample_values_masks_counts_and_sampler_state(history, shuffle, decay, capacity):
+	from stockguidance.training.chunked import ChunkCache
+	from stockguidance.features.specification import MissingHistoryPolicy
+	from stockguidance.training.resident import BatchSource
+	fields = {key:value.copy() for key,value in history.fields.items()}
+	fields["close"][27,1] = np.nan
+	history = replace(history, fields=fields, target=TargetSpecV2(), features=replace(history.features,
+		channels=("relative_close","present"), missing_history=MissingHistoryPolicy.ZERO_FILL))
+	dataset = cases(history)
+	dataset = dataset.with_preprocessing(fit_training_preprocessing(dataset, PreprocessingSpec("standard","standard")))
+	config = TrainingConfig(batch_size=4, shuffle=shuffle, recency_decay=decay)
+	report = {"chunk_uploads":0}
+	cache = ChunkCache(capacity, dataset.history.features.input_size, 3, torch.device("cpu"), report)
+	source = BatchSource(dataset, config, "chunked_cases", chunk_cache=cache)
+	left,right = torch.Generator().manual_seed(17),torch.Generator().manual_seed(17)
+	stream = make_loader(dataset,config,left,shuffle=shuffle,training=True)
+	loaded = source.loader(right,shuffle=shuffle,training=True)
+	for _ in range(3):
+		before = report["chunk_uploads"]
+		# Chunk-local batching changes order and may add a short batch at each
+		# boundary, but must retain every sampled row and its missing labels.
+		expected = list(stream)
+		actual = [(x.clone(), y.clone()) for x, y in loaded]
+		def ordered_rows(batches):
+			x = torch.cat([batch[0].clone() for batch in batches])
+			y = torch.cat([batch[1].clone() for batch in batches])
+			order = sorted(range(len(x)), key=lambda i: tuple(x[i].tolist()))
+			return x[order], y[order]
+		for x,y in zip(ordered_rows(expected), ordered_rows(actual)):
+			torch.testing.assert_close(x,y,rtol=0,atol=0,equal_nan=True)
+		assert report["chunk_uploads"]-before <= (len(dataset.eligible)+capacity-1)//capacity
+		assert torch.equal(left.get_state(),right.get_state())
+	if capacity == 6:
+		assert report["chunk_uploads"] == 1
+
+
+def test_training_finishes_each_chunk_before_switching(history):
+	from stockguidance.training.chunked import ChunkCache, ChunkBatchLoader
+	dataset = cases(history)
+	cache = ChunkCache(3, history.features.input_size, 3, torch.device("cpu"), {"chunk_uploads": 0})
+	indices = [[4, 0], [3, 2], [5, 1]]
+	loader = ChunkBatchLoader(cache, dataset, indices, 2, group_by_chunk=True)
+	assert list(loader._batches()) == [[4, 3], [5], [0, 2], [1]]
+	# Recency draws may repeat samples; grouping must preserve repetitions.
+	loader = ChunkBatchLoader(cache, dataset, [[4, 0], [4, 1]], 2, group_by_chunk=True)
+	assert list(loader._batches()) == [[4, 4], [0, 1]]
+	loader = ChunkBatchLoader(cache, dataset, indices, 2, group_by_chunk=False)
+	assert list(loader._batches()) == indices
+
+
+def test_chunk_cache_replaces_only_on_miss_and_shares_training_evaluation(history, monkeypatch):
+	from stockguidance.training.chunked import ChunkCache
+	from stockguidance.training.resident import BatchSource
+	dataset = cases(history)
+	config = TrainingConfig(batch_size=2,shuffle=False)
+	report = {"chunk_uploads":0}
+	cache = ChunkCache(3, history.features.input_size, 3, torch.device("cpu"), report)
+	source = BatchSource(dataset,config,"chunked_cases",chunk_cache=cache)
+	loader = iter(source.loader(torch.Generator(),shuffle=False))
+	x,y = next(loader)
+	assert report["chunk_uploads"] == 1
+	assert x.untyped_storage().data_ptr() == cache.inputs.untyped_storage().data_ptr()
+	x,y = next(loader)
+	assert report["chunk_uploads"] == 2
+	# A cache hit must not reconstruct or re-upload any samples.
+	original = dataset.case_arrays
+	monkeypatch.setattr(ArrayTrainingDataset,"case_arrays",lambda *args: pytest.fail("Cache hit rebuilt samples"))
+	x,y = next(loader)
+	assert report["chunk_uploads"] == 2
+	monkeypatch.undo()
+	evaluation = cases(history,range(32,35))
+	source = BatchSource(evaluation,config,"chunked_cases",chunk_cache=cache)
+	next(iter(source.loader(torch.Generator(),shuffle=False)))
+	assert cache.dataset is evaluation and report["chunk_uploads"] == 3
+
+
+def test_chunk_capacity_respects_budget_and_batch_scratch(history):
+	from stockguidance.training.resident import _build_chunked_sources
+	dataset = cases(history)
+	config = TrainingConfig(batch_size=2)
+	row_bytes = (history.features.input_size+3)*4
+	scratch = 2*(2*row_bytes+8)
+	report = {}
+	sources = _build_chunked_sources((_plan(dataset),),config,torch.device("cpu"),scratch+3*row_bytes+row_bytes-1,report)
+	assert report["selected"] == "gpu_chunked" and report["chunk_capacity"] == 3
+	assert sources[0].chunk_cache.capacity == 3
+	assert report["chunk_bytes"]+report["chunk_scratch_bytes"] <= scratch+4*row_bytes-1
+	assert _build_chunked_sources((_plan(dataset),),config,torch.device("cpu"),scratch+row_bytes-1,{}) is None
+
+
+def test_evicted_chunks_reuse_prepared_samples(history, monkeypatch, capsys):
+	from stockguidance.training.chunked import ChunkCache
+	dataset = cases(history)
+	report = {"chunk_uploads": 0}
+	cache = ChunkCache(3, history.features.input_size, 3, torch.device("cpu"), report)
+	cache.ensure(dataset, 0)
+	expected_inputs = cache.inputs.clone()
+	expected_targets = cache.targets.clone()
+	cache.ensure(dataset, 3)
+	monkeypatch.setattr(ArrayTrainingDataset, "case_arrays", lambda *args: pytest.fail("Evicted chunk rebuilt samples"))
+	cache.ensure(dataset, 0)
+	torch.testing.assert_close(cache.inputs, expected_inputs)
+	torch.testing.assert_close(cache.targets, expected_targets)
+	assert report["chunk_uploads"] == 3
+	assert report["chunk_preparation_seconds"] >= 0
+	assert report["chunk_upload_seconds"] >= 0
+	logs = capsys.readouterr().err
+	assert "preparing chunk: samples=1-3/" in logs
+	assert "uploading chunk:" in logs and "chunk ready:" in logs
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for chunked fallback integration")
+def test_gpu_chunked_fallback_is_deterministic_and_resumes(history, tmp_path):
+	from stockguidance.features.specification import MissingHistoryPolicy
+	fields = {key:value.copy() for key,value in history.fields.items()}
+	fields["close"][27,1] = np.nan
+	history = replace(history,fields=fields,target=TargetSpecV2(),features=replace(history.features,
+		channels=("relative_close","present"),missing_history=MissingHistoryPolicy.ZERO_FILL))
+	dataset = cases(history)
+	row_bytes = (history.features.input_size+3)*4
+	budget = 2*(2*row_bytes+8)+2*row_bytes
+	config = TrainingConfig(model=ModelSpec(hidden_widths=(4,)),device=DeviceChoice.CUDA,
+		batch_storage=BatchStorage.AUTO,gpu_data_max_bytes=budget,epochs=3,batch_size=2,
+		shuffle=True,learning_rate=0.001,seed=0)
+	chunked = train_model(dataset,config,tmp_path/"chunked.sgmodel")
+	assert chunked.batch_storage["selected"] == "gpu_chunked"
+	assert chunked.batch_storage["chunk_capacity"] == 2
+	assert chunked.batch_storage["chunk_uploads"] > 1
+	repeated = train_model(dataset,config,tmp_path/"repeated.sgmodel")
+	train_model(dataset,replace(config,epochs=1),tmp_path/"first.sgmodel",checkpoint_path=tmp_path/"chunk.pt")
+	resumed = train_model(dataset,config,tmp_path/"resumed.sgmodel",resume_from=tmp_path/"chunk.pt")
+	left = load_artifact(chunked.artifact).model.state_dict()
+	for other in (repeated,resumed):
+		for name,value in load_artifact(other.artifact).model.state_dict().items():
+			torch.testing.assert_close(left[name],value,rtol=1e-5,atol=1e-6)
+	assert chunked.training_mae == pytest.approx(repeated.training_mae,rel=1e-6)
+
+
+def test_chunk_allocation_retries_smaller_window_after_oom(history,monkeypatch):
+	from stockguidance.training import resident as module
+	dataset = cases(history)
+	config = TrainingConfig(batch_size=1)
+	row_bytes = (history.features.input_size+3)*4
+	capacities = []
+	original = module.ChunkCache
+	def allocate(capacity,*args):
+		capacities.append(capacity)
+		if capacity > 1:
+			raise torch.OutOfMemoryError("fixture chunk allocation")
+		return original(capacity,*args)
+	monkeypatch.setattr(module,"ChunkCache",allocate)
+	monkeypatch.setattr(torch.cuda,"empty_cache",lambda:None)
+	report = {}
+	sources = module._build_chunked_sources((_plan(dataset),),config,torch.device("cpu"),6*row_bytes+8,report)
+	assert capacities == [4,2,1]
+	assert report["chunk_capacity"] == 1
+	assert sources[0].mode == "chunked_cases"

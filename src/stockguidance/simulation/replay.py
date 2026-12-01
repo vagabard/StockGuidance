@@ -195,7 +195,7 @@ class SavedScoreSource(ScoreSource):
 		if tuple(item.ticker_id for item in scores) != specification.ticker_ids or tuple(item.ticker_id for item in eligibility) != specification.ticker_ids:
 			missing = sorted(set(request.features.ticker_ids) - {item.ticker_id for item in scores})
 			raise ReplayCoverageError(f"Saved scores do not cover the requested ordered universe; missing={missing}")
-		ranking = rank_scores(scores, eligibility, request.top_k)
+		ranking = rank_scores(scores, eligibility, request.top_k, allow_unavailable=request.features.missing_history.value == "zero_fill")
 		sessions = tuple(self.calendar.shift(timing.entry_session, offset) for offset in range(-request.features.lookback_sessions, 0))
 		features = FeatureValues(specification, sessions, (0.0,) * specification.input_size)
 		targets = TargetValues((None,) * len(specification.ticker_ids), (None,) * len(specification.ticker_ids))

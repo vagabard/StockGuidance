@@ -66,3 +66,12 @@ def test_external_layouts_are_validated(samples, problem):
 			scores = tuple(reversed(scores))
 		with pytest.raises(ValueError):
 			rank_scores(scores, assessment, 0 if problem == "invalid_k" else 5)
+
+
+def test_sparse_ranking_excludes_unavailable_ticker_even_with_highest_score(samples):
+	assessment = assess_eligibility((17,3), EligibilityPolicy(200), samples.decision(), (liquidity(samples, 3),))
+	scores = (RankedTicker(17, 100.0), RankedTicker(3, 1.0))
+	assert rank_scores(scores, assessment, 5, allow_unavailable=True) == (scores[1],)
+	assert assessment[0].state is EligibilityState.UNAVAILABLE
+	missing = assess_eligibility((17,3), EligibilityPolicy(200), samples.decision(), ())
+	assert rank_scores(scores, missing, 5, allow_unavailable=True) == ()

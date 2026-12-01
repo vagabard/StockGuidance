@@ -77,6 +77,23 @@ class LoopTimer:
 			max(0.0,total-sum(self.stages.values())),completion_wait)
 
 
+def sum_loop_timings(timings: list[LoopTiming]) -> LoopTiming | None:
+	"""Combine epoch counters and durations for a progress interval."""
+	if not timings:
+		return None
+	return LoopTiming(
+		timings[0].device,
+		sum(t.batches for t in timings),
+		sum(t.samples for t in timings),
+		sum(t.total_seconds for t in timings),
+		{name: sum(t.stage_seconds.get(name, 0.0) for t in timings) for name in STAGES},
+		None if all(t.cuda_stage_seconds is None for t in timings) else
+		{name: sum((t.cuda_stage_seconds or {}).get(name, 0.0) for t in timings) for name in STAGES[1:]},
+		sum(t.other_seconds for t in timings),
+		sum(t.completion_wait_seconds for t in timings),
+	)
+
+
 def print_loop_timing(label: str, timing: LoopTiming | None) -> None:
 	if timing is None:
 		return

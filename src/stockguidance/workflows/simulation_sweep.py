@@ -39,7 +39,7 @@ class SweepOptions:
 	calendar_id: str = "XNYS"
 	output_directory: Path | None = None
 	plan_only: bool = False
-	seedtrials: int = 1
+	ensemble_size: int = 1
 
 
 def run_sweep(options: SweepOptions) -> dict[str, Any]:
@@ -49,7 +49,7 @@ def run_sweep(options: SweepOptions) -> dict[str, Any]:
 		training_range(duration)
 	if not options.hidden_layers or len(set(options.hidden_layers)) != len(options.hidden_layers):
 		raise ValueError("Provide distinct hidden-layer architectures")
-	if options.seedtrials < 1 or options.datetrials is not None and options.datetrials < 1:
+	if options.ensemble_size < 1 or options.datetrials is not None and options.datetrials < 1:
 		raise ValueError("Date and seed trial counts must be positive")
 	shared = options.simulation
 	for value in (shared.epochs, shared.simulate_every):
@@ -90,7 +90,7 @@ def run_sweep(options: SweepOptions) -> dict[str, Any]:
 					 "simulation_period_sessions": shared.simulation_period, "shared_options": vars(shared), "settings": base}, parent.run_id), run_id=name)
 				definitions = tuple({"date_trial": index, "seed_trial": offset + 1, "seed_offset": offset,
 					"training_start": str(resolve_start(f"-{duration}", date.fromisoformat(end))), "training_end": end}
-					for index, end in enumerate(dates["end_dates"], 1) for offset in range(options.seedtrials))
+					for index, end in enumerate(dates["end_dates"], 1) for offset in range(options.ensemble_size))
 				if options.plan_only:
 					for index, definition in enumerate(definitions, 1):
 						trial_handle = service.create(RunConfig(RunOperation.TRIAL, definition, child.run_id), run_id=f"trial{index}")
@@ -98,6 +98,13 @@ def run_sweep(options: SweepOptions) -> dict[str, Any]:
 							service.create(RunConfig(RunOperation.TRIAL, {"epochs": epoch, "checkpoint_index": checkpoint_index}, trial_handle.run_id), run_id=f"epoch-{epoch}")
 						if checkpoints:
 							save_group(service, trial_handle)
+					if options.ensemble_size > 1:
+						for date_index in range(1, len(dates["end_dates"]) + 1):
+							for checkpoint in (range(1, len(checkpoints) + 1) if checkpoints else (0,)):
+								for method in ("score_sum", "rank_sum"):
+									service.create(RunConfig(RunOperation.TRIAL, {"date_trial": date_index,
+										"ensemble_method": method, "ensemble_size": options.ensemble_size, "checkpoint": checkpoint}, child.run_id),
+										run_id=f"ensemble-{date_index}-{checkpoint}-{method}")
 					save_group(service, child)
 				else:
 					service.start(child.run_id)
@@ -112,10 +119,11 @@ def run_sweep(options: SweepOptions) -> dict[str, Any]:
 					execute_simulation_trials(service, child, definitions, resolve)
 				save_group(service, parent)
 		report = save_group(service, parent, finalize=not options.plan_only)
-		total_trials = len(dates["end_dates"]) * options.seedtrials * len(options.training_ranges) * len(options.hidden_layers)
+		total_trials = len(dates["end_dates"]) * options.ensemble_size * len(options.training_ranges) * len(options.hidden_layers)
 		report.update(output_directory=str(parent.directory), total_trials=total_trials,
 			dates_id=dates["dates_id"])
-		report["total_simulations"] = total_trials * max(1, len(checkpoints))
+		report["total_simulations"] = (total_trials + (0 if options.ensemble_size == 1 else
+			2 * len(dates["end_dates"]) * len(options.training_ranges) * len(options.hidden_layers))) * max(1, len(checkpoints))
 		if checkpoints:
 			report["epoch_checkpoints"] = list(checkpoints)
 		return report

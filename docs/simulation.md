@@ -259,11 +259,11 @@ separate `simulation-models` directory is no longer used.
 
 ### Date and seed trials
 
-Both simulation commands accept `--datetrials N` and `--seedtrials M`. They
+Both simulation commands accept `--datetrials N` and `--ensemble-size M`. They
 execute N × M independent portfolios per parameter set. With neither option,
 a standalone simulation uses its requested dates and training seed once.
-`--seedtrials M` uses the configured training seed, then seed+1 through seed+M-1,
-on the same dates. Each seed trial trains a fresh model and starts with fresh
+`--ensemble-size M` uses the configured training seed, then seed+1 through seed+M-1,
+on the same dates. Each member trains a fresh model and starts with fresh
 capital. Multiple seed trials require a training-based policy; fixed artifacts
 already have a fixed training seed.
 
@@ -288,7 +288,7 @@ For five dates and three training seeds at each date:
 ```powershell
 & .\.venv\Scripts\python.exe -m stockguidance.cli.simulate `
   --start-date=-1y --simulation-period 5d `
-  --datetrials 5 --seedtrials 3 --date-start=-3y `
+  --datetrials 5 --ensemble-size 3 --date-start=-3y `
   --dates-file output/trial-dates.json
 ```
 
@@ -358,7 +358,7 @@ training seed) come from optional `--config` using recommendation settings.
 settings. Single simulations also accept `--hidden-layers 128,128,64` for a new
 fit. Existing artifacts retain their own architecture.
 
-Add `--seedtrials 3` to run three training seeds for each selected date and
+Add `--ensemble-size 3` to run three training seeds for each selected date and
 parameter set. The dates and seed offsets are paired across all parameter sets.
 The default seed-trial count is one. New sweeps default to one date unless
 `--datetrials` or a reused dates file supplies another count.
@@ -604,3 +604,17 @@ Failure manifests retain the exception type and message for local diagnosis;
 the run-contract sanitizer redacts credential-shaped values. CLI output remains
 generic, and no production database, live provider, or trade endpoint is used
 by replay or rerun services.
+
+
+Ensemble decisions combine every ticker before eligibility and top-k filtering:
+`score_sum` adds raw network outputs per ticker and selects the highest totals.
+With a fixed member count this ranks identically to averaging. It preserves
+score gaps, but networks with larger output scales can dominate.
+`rank_sum` assigns rank 1 to each network's highest score, adds ranks by ticker,
+and selects the lowest totals. Ties receive average ranks; final ties use ticker
+ID. Reports store negative rank sums to fit the existing highest-score convention.
+Ranks ignore score scale but also discard confidence gaps. Both methods are
+reported alongside individual members, including at each epoch checkpoint.
+Ensembles require complete, matching decision and execution evidence from all
+members. No extra model training is required. `--seedtrials` has been removed;
+use `--ensemble-size` (default 1).

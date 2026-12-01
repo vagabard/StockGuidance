@@ -1,3 +1,7 @@
+from contextlib import contextmanager
+from collections.abc import Iterator
+from time import perf_counter
+import sys
 from pathlib import Path
 from typing import Any
 from decimal import Decimal
@@ -12,7 +16,23 @@ from stockguidance.reporting.metrics import compare_simulations
 from stockguidance.reporting.groups import group_rows
 from stockguidance.reporting.market_benchmarks import spy_comparison_rows, spy_equity_overlay
 from stockguidance.runs.contracts import RunOperation, RunStatus
-from stockguidance.runs.service import RunDirectoryService
+from stockguidance.runs.service import RunDirectoryService, _load_summary
+
+
+@contextmanager
+def _gui_phase(name: str, **context: object) -> Iterator[dict[str, object]]:
+	"""Print server-side GUI timings without adding widgets or reading reports."""
+	started = perf_counter()
+	def details() -> str:
+		return "" if not context else "; " + "; ".join(f"{key}={value}" for key, value in context.items())
+	print(f"[reports timing] {name}: starting{details()}", file=sys.stderr, flush=True)
+	try:
+		yield context
+	except BaseException:
+		print(f"[reports timing] {name}: interrupted after {perf_counter()-started:.3f}s{details()}", file=sys.stderr, flush=True)
+		raise
+	else:
+		print(f"[reports timing] {name}: complete in {perf_counter()-started:.3f}s{details()}", file=sys.stderr, flush=True)
 
 
 class _SummaryService(RunDirectoryService):
@@ -21,17 +41,54 @@ class _SummaryService(RunDirectoryService):
 	def __init__(self, root: str) -> None:
 		super().__init__(root)
 		self._manifests: dict[str, RunManifest] = {}
+		self._list_manifests: dict[str, RunManifest] = {}
 		self.inspections: dict[str, Any] = {}
 		self._listing: dict[bool, Any] = {}
+		self.manifest_reads = 0
+		self.manifest_read_seconds = 0.0
 
 	def list_runs(self, *, include_invalid: bool = True) -> Any:
 		if include_invalid not in self._listing:
-			self._listing[include_invalid] = super().list_runs(include_invalid=include_invalid)
+			with _gui_phase("run discovery and summary loading") as timing:
+				reads, seconds = self.manifest_reads, self.manifest_read_seconds
+				self._listing[include_invalid] = super().list_runs(include_invalid=include_invalid)
+				timing.update(runs=len(self._listing[include_invalid]), manifest_reads=self.manifest_reads-reads,
+					manifest_read_seconds=f"{self.manifest_read_seconds-seconds:.3f}")
 		return self._listing[include_invalid]
+
+	def _listing_manifest(self, run_id: str) -> RunManifest:
+		if run_id in self._manifests:
+			return self._manifests[run_id]
+		if run_id not in self._list_manifests:
+			started, prior_seconds = perf_counter(), self.manifest_read_seconds
+			try:
+				path = self._run_directory(run_id)
+				try:
+					manifest = RunManifest.from_mapping(_load_summary(path, listing_only=True))
+				except ValueError:
+					manifest = RunManifest.from_mapping(_load_summary(path, listing_only=True, refresh=True))
+				parent = run_id.rsplit("/", 1)[0] if "/" in run_id else None
+				if manifest.run_id != run_id or manifest.parent_run_id != parent:
+					raise ValueError("Listing manifest identity does not match its directory")
+				if parent is not None:
+					self._listing_manifest(parent)
+				self._list_manifests[run_id] = manifest
+			finally:
+				self.manifest_reads += 1
+				nested_seconds = self.manifest_read_seconds-prior_seconds
+				self.manifest_read_seconds += max(0.0, perf_counter()-started-nested_seconds)
+		return self._list_manifests[run_id]
 
 	def _read(self, run_id: str, ancestors: set[str], *, summary_only: bool = False) -> RunManifest:
 		if run_id not in self._manifests:
-			self._manifests[run_id] = super()._read(run_id, ancestors, summary_only=True)
+			started = perf_counter()
+			prior_seconds = self.manifest_read_seconds
+			try:
+				self._manifests[run_id] = super()._read(run_id, ancestors, summary_only=True)
+			finally:
+				self.manifest_reads += 1
+				nested_seconds = self.manifest_read_seconds-prior_seconds
+				self.manifest_read_seconds += max(0.0, perf_counter()-started-nested_seconds)
 		return self._manifests[run_id]
 
 
@@ -105,43 +162,49 @@ def _epoch_summary(rows: list[dict[str, Any]], show_spy: bool) -> list[dict[str,
 
 
 def _show_epoch_chart(st: Any, service: RunDirectoryService, run_id: str) -> None:
-	rows = sorted(_epoch_rows(service, run_id), key=lambda row: int(str(row["Epoch"])))
+	with _gui_phase("checkpoint collection", run_id=run_id) as timing:
+		rows = sorted(_epoch_rows(service, run_id), key=lambda row: int(str(row["Epoch"])))
+		timing["checkpoints"] = len(rows)
 	if not rows:
 		return
 	st.subheader("Final simulation value by training epoch")
 	show_spy = st.checkbox("Relative to S&P 500", value=False, key=f"epoch-spy-{run_id}")
-	points = _epoch_summary(rows, show_spy)
+	with _gui_phase("epoch aggregation", relative_to_spy=show_spy) as timing:
+		points = _epoch_summary(rows, show_spy)
+		timing["points"] = len(points)
 	if show_spy and any("S&P 500 buy-and-hold ($)" not in row for row in rows):
 		st.info("S&P 500 buy-and-hold data is unavailable for some checkpoints.")
 	if not points:
 		return
-	center = 1.0 if show_spy else 1000.0
-	value_field = "Relative to S&P 500" if show_spy else "Portfolio value ($)"
-	value_format = ".3f" if show_spy else "$,.2f"
-	if show_spy:
-		for point in points:
-			point[value_field] = point.pop("Portfolio value ($)")
-	radius = max(0.01 if show_spy else 1.0, max(abs(point[bound] - center) for point in points for bound in ("Lower", "Upper")) * 1.1)
-	x = {"field": "Epoch", "type": "quantitative", "axis": {"values": sorted({int(str(row["Epoch"])) for row in rows}), "format": "d"}}
-	color = {"field": "Series", "type": "nominal", "legend": {"orient": "bottom", "labelLimit": 1000, "columns": 1, "title": "Parameters"}}
-	tooltip = [{"field": "Series", "type": "nominal"}, {"field": "Epoch", "type": "quantitative", "format": "d"},
-		{"field": value_field, "type": "quantitative", "format": value_format},
-		{"field": "Lower", "type": "quantitative", "format": value_format},
-		{"field": "Upper", "type": "quantitative", "format": value_format}, {"field": "Trials", "type": "quantitative"}]
-	st.vega_lite_chart({
-		"data": {"values": points},
-		"layer": [
-			{"mark": {"type": "line", "point": True}, "encoding": {"x": x, "color": color, "tooltip": tooltip}},
-			{"mark": {"type": "errorbar", "ticks": True}, "encoding": {
-				"x": x, "y": {"field": "Lower", "type": "quantitative"}, "y2": {"field": "Upper"}, "color": color, "tooltip": tooltip}},
-			{"data": {"values": [{value_field: center}]},
-			 "mark": {"type": "rule", "color": "#808080", "strokeDash": [5, 4]},
-			 "encoding": {"tooltip": {"value": "Equal performance to S&P 500: 1" if show_spy else "Starting portfolio value: $1,000"}}},
-		],
-		"encoding": {
-			"y": {"field": value_field, "type": "quantitative", "axis": {"format": value_format}, "scale": {"zero": False, "nice": False, "domain": [center - radius, center + radius]}},
-		},
-	}, use_container_width=True)
+	with _gui_phase("epoch chart preparation", points=len(points)):
+		center = 1.0 if show_spy else 1000.0
+		value_field = "Relative to S&P 500" if show_spy else "Portfolio value ($)"
+		value_format = ".3f" if show_spy else "$,.2f"
+		if show_spy:
+			for point in points:
+				point[value_field] = point.pop("Portfolio value ($)")
+		radius = max(0.01 if show_spy else 1.0, max(abs(point[bound] - center) for point in points for bound in ("Lower", "Upper")) * 1.1)
+		x = {"field": "Epoch", "type": "quantitative", "axis": {"values": sorted({int(str(row["Epoch"])) for row in rows}), "format": "d"}}
+		color = {"field": "Series", "type": "nominal", "legend": {"orient": "bottom", "labelLimit": 1000, "columns": 1, "title": "Parameters"}}
+		tooltip = [{"field": "Series", "type": "nominal"}, {"field": "Epoch", "type": "quantitative", "format": "d"},
+			{"field": value_field, "type": "quantitative", "format": value_format},
+			{"field": "Lower", "type": "quantitative", "format": value_format},
+			{"field": "Upper", "type": "quantitative", "format": value_format}, {"field": "Trials", "type": "quantitative"}]
+	with _gui_phase("epoch chart serialization", points=len(points)):
+		st.vega_lite_chart({
+			"data": {"values": points},
+			"layer": [
+				{"mark": {"type": "line", "point": True}, "encoding": {"x": x, "color": color, "tooltip": tooltip}},
+				{"mark": {"type": "errorbar", "ticks": True}, "encoding": {
+					"x": x, "y": {"field": "Lower", "type": "quantitative"}, "y2": {"field": "Upper"}, "color": color, "tooltip": tooltip}},
+				{"data": {"values": [{value_field: center}]},
+				 "mark": {"type": "rule", "color": "#808080", "strokeDash": [5, 4]},
+				 "encoding": {"tooltip": {"value": "Equal performance to S&P 500: 1" if show_spy else "Starting portfolio value: $1,000"}}},
+			],
+			"encoding": {
+				"y": {"field": value_field, "type": "quantitative", "axis": {"format": value_format}, "scale": {"zero": False, "nice": False, "domain": [center - radius, center + radius]}},
+			},
+		}, use_container_width=True)
 	st.caption("Lines show the mean final value across completed trials for each parameter combination. Error bars show ±1 sample standard deviation (zero for a single trial); tooltips show trial counts. Relative mode divides each trial's final portfolio value by its S&P buy-and-hold value for the same dates, then computes the mean and error bars. Missing benchmarks are excluded. The scale is centered at 1 in relative mode and $1,000 otherwise.")
 
 
@@ -151,7 +214,8 @@ def _show_performance(st: object, document: object) -> None:
 		return
 	from stockguidance.reporting.inspection import performance_series
 
-	performance = performance_series(document)  # type: ignore[arg-type]
+	with _gui_phase("performance series preparation"):
+		performance = performance_series(document)  # type: ignore[arg-type]
 	if performance is None:
 		return
 	dataframe = getattr(st, "dataframe", None)
@@ -192,16 +256,35 @@ def _show_performance(st: object, document: object) -> None:
 
 
 def _inspect(service: RunDirectoryService, run_id: str) -> Any:
-	if not isinstance(service, _SummaryService):
-		return inspect_saved_run(service, run_id)
-	if run_id not in service.inspections:
-		manifest = service.read(run_id)
-		service.inspections[run_id] = RunInspection(manifest, None, None, None, service.children(run_id, include_invalid=True), None)
-	return service.inspections[run_id]
+	with _gui_phase("selected run metadata", run_id=run_id):
+		if not isinstance(service, _SummaryService):
+			return inspect_saved_run(service, run_id)
+		if run_id not in service.inspections:
+			manifest = service.read(run_id)
+			service.inspections[run_id] = RunInspection(manifest, None, None, None, service.children(run_id, include_invalid=True), None)
+		return service.inspections[run_id]
 
 
 def _summary_service(root: str) -> _SummaryService:
 	return _SummaryService(root)
+
+
+def _saved_run_selectbox(st: Any, label: str, options: list[str], key: str) -> str:
+	"""Retain a run by identity when newly saved results change the options."""
+	state = getattr(st, "session_state", None)
+	if state is None:
+		return str(st.selectbox(label, options))
+	remembered = f"{key}-selection"
+	previous = state.get(remembered)
+	index = options.index(previous) if previous in options else 0
+	if key in state and state[key] not in options:
+		state[key] = options[index]
+	def remember() -> None:
+		state[remembered] = state[key]
+	selected = str(st.selectbox(label, options, index=index, key=key, on_change=remember))
+	# A separate value survives widget identity changes and widget cleanup.
+	state[remembered] = selected
+	return selected
 
 
 def _show_saved_runs(st: Any) -> None:
@@ -213,26 +296,32 @@ def _show_saved_runs(st: Any) -> None:
 	runs_root = Path(str(text_input("Runs root", "runs")))
 	operation_value = str(selectbox("Operation", ["all", *(item.value for item in RunOperation)]))
 	status_value = str(selectbox("Status", ["all", *(item.value for item in RunStatus)]))
-	cache_resource = getattr(st, "cache_resource", None)
-	if callable(cache_resource):
-		service_factory = cache_resource(ttl=60, max_entries=4, show_spinner=False)(_summary_service)
-		if st.button("Refresh saved runs"):
-			service_factory.clear()
-		service = service_factory(str(runs_root.resolve()))
-	else:
-		service = _SummaryService(str(runs_root))
-	items = list_saved_runs(service, operation=None if operation_value == "all" else RunOperation(operation_value), status=None if status_value == "all" else RunStatus(status_value), include_invalid=False)
+	with _gui_phase("summary cache lookup"):
+		cache_resource = getattr(st, "cache_resource", None)
+		if callable(cache_resource):
+			service_factory = cache_resource(ttl=60, max_entries=4, show_spinner=False)(_summary_service)
+			if st.button("Refresh saved runs"):
+				service_factory.clear()
+			service = service_factory(str(runs_root.resolve()))
+		else:
+			service = _SummaryService(str(runs_root))
+	with _gui_phase("saved run filtering") as timing:
+		items = list_saved_runs(service, operation=None if operation_value == "all" else RunOperation(operation_value), status=None if status_value == "all" else RunStatus(status_value), include_invalid=False)
+		timing["matching_runs"] = len(items)
 	if not items:
 		info = getattr(st, "info", None)
 		if callable(info):
 			info("No saved runs match the selected filters.")
 		return
-	selected_id = str(selectbox("Saved run", [item.run_id for item in items]))
+	selection_key = f"saved-run-{runs_root.resolve()}"
+	with _gui_phase("saved run selector", options=len(items)):
+		selected_id = _saved_run_selectbox(st, "Saved run", [item.run_id for item in items], selection_key)
 	inspection = _inspect(service, selected_id)
 	if callable(getattr(st, "vega_lite_chart", None)):
 		_show_epoch_chart(st, service, selected_id)
 	while inspection.children:
-		child_id = str(selectbox(f"Child run of {selected_id}", ["Overview", *(child.run_id for child in inspection.children if child.valid)]))
+		with _gui_phase("child run selector", parent=selected_id, children=len(inspection.children)):
+			child_id = _saved_run_selectbox(st, f"Child run of {selected_id}", ["Overview", *(child.run_id for child in inspection.children if child.valid)], f"{selection_key}-child-{selected_id}")
 		if child_id == "Overview":
 			break
 		selected_id = child_id
@@ -242,9 +331,11 @@ def _show_saved_runs(st: Any) -> None:
 		st.dataframe([{"Run": selected_id, "Operation": inspection.manifest.operation.value, "Status": inspection.manifest.status.value}])
 	multiselect = getattr(st, "multiselect", None)
 	if callable(multiselect) and len(items) > 1:
-		selected_ids = tuple(str(value) for value in multiselect("Compare saved runs", [item.run_id for item in items], default=[selected_id]))
+		with _gui_phase("comparison selector", options=len(items)):
+			selected_ids = tuple(str(value) for value in multiselect("Compare saved runs", [item.run_id for item in items], default=[selected_id]))
 		if len(selected_ids) > 1:
-			comparison = compare_saved_runs(tuple(_inspect(service, run_id) for run_id in selected_ids))
+			with _gui_phase("saved run comparison", runs=len(selected_ids)):
+				comparison = compare_saved_runs(tuple(_inspect(service, run_id) for run_id in selected_ids))
 			if callable(write):
 				st.dataframe([{"Run": item.manifest.run_id, "Status": item.manifest.status.value} for item in comparison.inspections])
 				if comparison.differences:
@@ -255,7 +346,8 @@ def _show_saved_runs(st: Any) -> None:
 		if callable(dataframe):
 			dataframe(child_table)
 	if st.checkbox("Load detailed report", value=False, key=f"report-details-{selected_id}"):
-		inspection = inspect_saved_run(service, selected_id)
+		with _gui_phase("detailed report loading", run_id=selected_id):
+			inspection = inspect_saved_run(service, selected_id)
 	if inspection.report_error is not None:
 		error = getattr(st, "error", None)
 		if callable(error):
@@ -265,20 +357,30 @@ def _show_saved_runs(st: Any) -> None:
 			dataframe = getattr(st, "dataframe", None)
 			if callable(dataframe):
 				dataframe(group_rows(inspection.report))
-		_show_performance(st, inspection.report)
+		with _gui_phase("performance rendering", run_id=selected_id):
+			_show_performance(st, inspection.report)
 
 
 def main() -> None:
-	import streamlit as st
+	with _gui_phase("GUI rerun total"):
+		_main()
 
-	st.set_page_config(page_title="StockGuidance reports", layout="wide")
-	st.title("Close-to-close run reports")
-	_show_saved_runs(st)
+
+def _main() -> None:
+	with _gui_phase("Streamlit import"):
+		import streamlit as st
+
+	with _gui_phase("saved run browser setup"):
+		st.set_page_config(page_title="StockGuidance reports", layout="wide")
+		st.title("Close-to-close run reports")
+		_show_saved_runs(st)
 	paths = st.text_area("Explicit report JSON paths, one per line")
 	if not paths.strip():
 		return
 	try:
-		documents = tuple(load_report(Path(value.strip())) for value in paths.splitlines() if value.strip())
+		with _gui_phase("explicit report loading") as timing:
+			documents = tuple(load_report(Path(value.strip())) for value in paths.splitlines() if value.strip())
+			timing["reports"] = len(documents)
 		simulations = tuple(document for document in documents if document.kind in (ReportKind.SIMULATION, ReportKind.SIMULATION_V2))
 		if simulations:
 			st.dataframe([summary.payload() for summary in compare_simulations(simulations)])

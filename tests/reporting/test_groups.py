@@ -184,3 +184,141 @@ def test_run_listing_skips_artifact_directories(tmp_path):
 	artifact.mkdir(parents=True)
 	(artifact / "manifest.json").write_text("invalid")
 	assert [item.run_id for item in service.list_runs()] == [parent.run_id]
+
+
+
+def test_saved_run_selector_retains_identity_when_options_change():
+	state = {}
+	calls = []
+	def selectbox(label, options, *, index, key, on_change):
+		calls.append((key, index))
+		state[key] = options[index]
+		return options[index]
+	ui = SimpleNamespace(session_state=state, selectbox=selectbox)
+	assert reports._saved_run_selectbox(ui, "Saved run", ["older", "target"], "runs") == "older"
+	# Model a user selection before a checkbox causes a refreshed run listing.
+	state["runs"] = state["runs-selection"] = "target"
+	assert reports._saved_run_selectbox(ui, "Saved run", ["new", "older", "target"], "runs") == "target"
+	assert calls[-1] == ("runs",2)
+	assert reports._saved_run_selectbox(ui, "Saved run", ["new", "older"], "runs") == "new"
+
+
+def test_relative_checkbox_keeps_selected_sweep_when_new_runs_appear():
+	AppTest = pytest.importorskip("streamlit.testing.v1").AppTest
+	app = AppTest.from_string("""
+import streamlit as st
+from stockguidance.viewers.reports import _saved_run_selectbox
+options = ["older", "target"]
+if st.session_state.get("new_run"):
+    options.insert(0, "new")
+selected = _saved_run_selectbox(st, "Saved run", options, "saved-run-test")
+st.checkbox("Relative to S&P 500", key=f"epoch-spy-{selected}")
+""").run()
+	assert not app.exception
+	app.selectbox[0].select("target").run()
+	app.session_state["new_run"] = True
+	app.checkbox[0].check().run()
+	assert not app.exception
+	assert app.selectbox[0].value == "target"
+	assert app.checkbox[0].value is True
+	app.run()
+	assert app.selectbox[0].value == "target"
+	assert app.checkbox[0].value is True
+
+
+def test_gui_phase_reports_duration_counts_and_interruptions(monkeypatch, capsys):
+	clock = iter((10.0,12.5,20.0,21.0))
+	monkeypatch.setattr(reports,"perf_counter",lambda:next(clock))
+	with reports._gui_phase("checkpoint collection",run_id="fixture") as timing:
+		timing["checkpoints"] = 299
+	with pytest.raises(ValueError):
+		with reports._gui_phase("report loading"):
+			raise ValueError("fixture failure")
+	output = capsys.readouterr()
+	assert output.out == ""
+	assert "[reports timing] checkpoint collection: starting; run_id=fixture" in output.err
+	assert "complete in 2.500s; run_id=fixture; checkpoints=299" in output.err
+	assert "[reports timing] report loading: interrupted after 1.000s" in output.err
+
+
+
+def test_gui_listing_reads_compact_summaries_and_keeps_full_details(tmp_path, monkeypatch):
+	from stockguidance.runs import service as module
+	service = RunDirectoryService(tmp_path / "runs")
+	parent = service.create(RunConfig(RunOperation.SIMULATION, {}))
+	service.start(parent.run_id)
+	child = service.create(RunConfig(RunOperation.TRIAL, {"epochs":10,"checkpoint_index":1},parent.run_id),run_id="epoch-10")
+	service.start(child.run_id)
+	service.update_sections(child.run_id,sections={"results":{"metrics":{"final_equity":"1234.00"},"predictions":[{"scores":[1]*10000}]}})
+	full = service.read(child.run_id)
+	assert len(full.results["predictions"][0]["scores"]) == 10000
+	read = module._safe_json_load
+	paths = []
+	def compact_only(path):
+		paths.append(path)
+		assert path.name != "manifest.json", "GUI parsed a full manifest despite a current compact cache"
+		return read(path)
+	monkeypatch.setattr(module,"_safe_json_load",compact_only)
+	snapshot = reports._SummaryService(str(service.runs_root))
+	items = snapshot.list_runs(include_invalid=False)
+	assert len(items) == 2
+	assert snapshot.read(child.run_id).results["metrics"]["final_equity"] == "1234.00"
+	assert "predictions" not in snapshot.read(child.run_id).results
+	assert len(paths) == 4
+
+
+@pytest.mark.parametrize("cache_problem",["missing","stale","corrupt","invalid_fields"])
+def test_gui_summary_cache_recovers_and_refreshes_legacy_runs(tmp_path, cache_problem, monkeypatch):
+	from stockguidance.runs import service as module
+	service = RunDirectoryService(tmp_path / "runs")
+	run = service.create(RunConfig(RunOperation.SIMULATION, {}))
+	cache = run.directory / "manifest.summary.json"
+	if cache_problem == "missing":
+		cache.unlink()
+	elif cache_problem == "stale":
+		payload = json.loads(run.manifest_path.read_text())
+		payload["results"]["metrics"] = {"final_equity":"9999.00"}
+		run.manifest_path.write_text(json.dumps(payload))
+	elif cache_problem == "corrupt":
+		cache.write_text("{broken")
+	else:
+		payload = json.loads(cache.read_text())
+		payload["manifest"] = {}
+		cache.write_text(json.dumps(payload))
+	snapshot = reports._SummaryService(str(service.runs_root))
+	manifest = snapshot.read(run.run_id)
+	assert manifest.run_id == run.run_id
+	if cache_problem == "stale":
+		assert manifest.results["metrics"]["final_equity"] == "9999.00"
+	assert cache.is_file()
+	read = module._safe_json_load
+	def compact_only(path):
+		assert path.name != "manifest.json"
+		return read(path)
+	monkeypatch.setattr(module,"_safe_json_load",compact_only)
+	assert reports._SummaryService(str(service.runs_root)).read(run.run_id).run_id == run.run_id
+
+
+@pytest.mark.parametrize("problem",["missing","stale","corrupt"])
+def test_lightweight_listing_refreshes_without_loading_unselected_details(tmp_path,problem,monkeypatch):
+	from stockguidance.runs import service as module
+	service=RunDirectoryService(tmp_path/"runs")
+	run=service.create(RunConfig(RunOperation.SIMULATION,{}))
+	cache=run.directory/"manifest.listing.json"
+	if problem=="missing": cache.unlink()
+	elif problem=="corrupt": cache.write_text("invalid")
+	else:
+		payload=json.loads(run.manifest_path.read_text())
+		payload["status"]="running"
+		payload["timestamps"]["started_at"]=payload["timestamps"]["created_at"]
+		run.manifest_path.write_text(json.dumps(payload))
+	items=reports._SummaryService(str(service.runs_root)).list_runs(include_invalid=False)
+	assert len(items)==1
+	assert items[0].manifest.status is (RunStatus.RUNNING if problem=="stale" else RunStatus.PENDING)
+	assert not items[0].manifest.original_configuration
+	read=module._safe_json_load
+	def listing_only(path):
+		assert path.name=="manifest.listing.json"
+		return read(path)
+	monkeypatch.setattr(module,"_safe_json_load",listing_only)
+	assert len(reports._SummaryService(str(service.runs_root)).list_runs(include_invalid=False))==1

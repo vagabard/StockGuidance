@@ -76,7 +76,7 @@ def test_plan_pairs_dates_and_seeds_across_parameter_sets(tmp_path, monkeypatch)
 	monkeypatch.setattr(sweep, "resolve_simulation", lambda *args: pytest.fail("Planning must not read the database"))
 	options = sweep.SweepOptions(tmp_path / "dates.json", ("183d", "1y", "2y"),
 		hidden_layers=((64,64), (128,128,64), (128,256)), date_start="2024-01-01", date_end="2024-12-31",
-		datetrials=5, seedtrials=2, seed=3, output_directory=tmp_path / "first", plan_only=True)
+		datetrials=5, ensemble_size=2, seed=3, output_directory=tmp_path / "first", plan_only=True)
 	plan = sweep.run_sweep(options)
 	assert plan["total_trials"] == 90
 	service = RunDirectoryService(tmp_path)
@@ -86,7 +86,7 @@ def test_plan_pairs_dates_and_seeds_across_parameter_sets(tmp_path, monkeypatch)
 	assert len(children) == 9
 	end_dates = json.loads(options.dates_file.read_text())["end_dates"]
 	for child in children:
-		trials = service.children(child.run_id)
+		trials = [c for c in service.children(child.run_id) if "ensemble_method" not in c.manifest.original_configuration]
 		assert len(trials) == 10
 		assert {t.manifest.original_configuration["training_end"] for t in trials} == set(end_dates)
 		assert {t.manifest.original_configuration["seed_offset"] for t in trials} == {0,1}
@@ -138,13 +138,13 @@ def test_range_units_and_leap_year_start_dates(tmp_path):
 
 def test_cli_plan_only_supports_relative_date_window(tmp_path, capsys):
 	assert cli.main(["--dates-file", str(tmp_path / "dates.json"), "--training-ranges", "183d", "1y", "2y",
-		"--date-start", "-3y", "--date-end", "2024-12-31", "--datetrials", "5", "--seedtrials", "2", "--hidden-layers", "128,256",
+		"--date-start", "-3y", "--date-end", "2024-12-31", "--datetrials", "5", "--ensemble-size", "2", "--hidden-layers", "128,256",
 		"--simulation-period", "5d", "--plan-only", "--output-directory", str(tmp_path / "plan")]) == 0
 	assert json.loads(capsys.readouterr().out)["total_trials"] == 30
 
 
 @pytest.mark.parametrize("flags", [["--training-ranges", "0d"], ["--training-ranges", "1m"], ["--training-ranges", "1y", "--datetrials", "0"],
-	["--training-ranges", "1y", "--seedtrials", "0"], ["--training-ranges", "1y", "--hidden-layers", "128,0"], ["--training-ranges", "1y", "--simulation-period", "0d"]])
+	["--training-ranges", "1y", "--ensemble-size", "0"], ["--training-ranges", "1y", "--hidden-layers", "128,0"], ["--training-ranges", "1y", "--simulation-period", "0d"]])
 def test_invalid_cli_inputs_fail_before_planning(flags):
 	with pytest.raises(SystemExit) as error:
 		cli.parse_args(["--dates-file", "dates.json", *flags])

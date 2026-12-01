@@ -594,3 +594,64 @@ def test_sparse_history_union_presence_and_missing_targets(prepared_store):
 		assert outputs.grad[0,2] == 0
 	result = train_model(dataset.with_preprocessing(fitted), TrainingConfig(epochs=1, device=DeviceChoice.CPU), source.data_root / "sparse.sgmodel")
 	assert result.artifact is not None
+
+
+def test_sparse_sweep_excludes_unavailable_tickers_without_skipping_decisions(prepared_store, tmp_path, monkeypatch, fitted_models):
+	import json
+	from stockguidance.database.table_names import load_table_names
+	from stockguidance.workflows import flexible_recommendation, flexible_simulation, simulation_runtime
+	from stockguidance.workflows.flexible_simulation import SimulationSetup
+	from stockguidance.workflows.simulation_sweep import SweepOptions, run_sweep
+	source, db, calendar, sessions, decisions, features = prepared_store
+	source.database_config.write_text(json.dumps({"host":"fixture", "database":"fixture", "user":"fixture", "password":""}))
+	for module in (flexible_recommendation, flexible_simulation, simulation_runtime):
+		monkeypatch.setattr(module, "source_from_database", lambda *args: (source, load_table_names()))
+		monkeypatch.setattr(module, "MySQLConnectionFactory", lambda: db)
+	# Keep these tickers in the trained universe, but make them unavailable to trade.
+	for session in sessions[3:]:
+		db.sql("DELETE FROM raw_stock_data WHERE ticker_id=29 AND date_id=?", (session.sequence,))
+		db.sql("UPDATE raw_stock_data SET transactions=NULL WHERE ticker_id=17 AND date_id=?", (session.sequence,))
+	config = tmp_path / "sparse.json"
+	config.write_text(json.dumps({"features":{"lookback_sessions":1,"channels":["relative_close","present"],"missing_history":"zero_fill"}, "data_loading":{"all_tickers":True}, "training":{"epochs":1,"device":"cpu"}}))
+	plan = run_sweep(SweepOptions(tmp_path / "dates.json", ("3d",), hidden_layers=((2,),),
+		simulation=SimulationSetup(config=config, simulation_period=5, top_k=1, allocation_policy="staggered_halves"),
+		date_start="2024-07-05", date_end="2024-07-05", datetrials=1, output_directory=tmp_path / "sweep"))
+	assert plan["complete"]
+	path, = (tmp_path / "sweep").glob("*/trial1/reports/simulation.json")
+	report = json.loads(path.read_text())
+	assert report["successful"] and report["complete"]
+	assert report["features"]["ticker_ids"] == [3,17,29]
+	assert not any(e["kind"] == "skipped_decision" for e in report["events"])
+	assert len(report["decisions"]) > 0
+	assert all([item["ticker_id"] for item in decision["ranking"]] == [3] for decision in report["decisions"])
+
+
+@pytest.mark.parametrize("batch_size", [1, 1000])
+def test_sparse_coverage_from_load_matches_aggregate_reference(prepared_store, monkeypatch, batch_size):
+	from decimal import Decimal
+	from stockguidance.database.prepared_history import Timings
+	from stockguidance.features.specification import MissingHistoryPolicy
+	from stockguidance.universe.selection import AverageVolumeFilter, UniverseFilters
+
+	source, db, calendar, sessions, decisions, features = prepared_store
+	table = seed_zscores(prepared_store)
+	db.sql("DELETE FROM raw_stock_data WHERE ticker_id=29 AND date_id=?", (sessions[2].sequence,))
+	db.sql(f"UPDATE {table} SET status=2,zscore=NULL WHERE ticker_id=17 AND date_id=?", (sessions[2].sequence,))
+	features = FeatureSpecV2(features.ticker_ids, 2, (PriceZScore(2), "raw_volume", "present"), missing_history=MissingHistoryPolicy.ZERO_FILL, adjustment=features.adjustment)
+	# This filter keeps everyone and exercises the original aggregate path.
+	reference = load_prepared_history(source, db, calendar, decisions, features, TargetSpec(),
+		filters=UniverseFilters(average_volume=AverageVolumeFilter(1, lower=Decimal(0))))
+	original_rows = Timings.rows
+	def reversed_load(self, cursor, sql, parameters, name, fetch_size):
+		result = original_rows(self, cursor, sql, parameters, name, fetch_size)
+		yield from reversed(list(result)) if "load batch" in name else result
+	monkeypatch.setattr(Timings, "rows", reversed_load)
+	db.statements.clear()
+	actual = load_prepared_history(source, db, calendar, decisions, features, TargetSpec(), batch_size=batch_size)
+	assert actual.selection == reference.selection
+	assert actual.revision == reference.revision
+	assert actual.selection["coverage_gaps"] == {"close": [29], "price_zscore_2": [17], "raw_volume": [29]}
+	for key in actual.fields:
+		np.testing.assert_array_equal(actual.fields[key], reference.fields[key])
+	assert not any("GROUP BY ticker_id" in sql for sql, _ in db.statements)
+	assert not any("ORDER BY" in sql for sql, _ in db.statements if sql.startswith("SELECT date_id,ticker_id,"))

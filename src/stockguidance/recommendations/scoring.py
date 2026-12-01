@@ -35,7 +35,7 @@ def predict_ranking(artifact: LoadedModel | LoadedEnsemble, sample: Sample, elig
 	# Preserve the v1 two-argument adapter for legacy artifacts; versioned
 	# artifacts use the symbol-aware path so their stable labels are retained.
 	scores = score_sample(artifact, sample) if symbols is None else score_sample(artifact, sample, symbols)
-	ranking = rank_scores(scores, eligibility, top_k)
+	ranking = rank_scores(scores, eligibility, top_k, allow_unavailable=sample.features.specification.missing_history.value == "zero_fill")
 	members = (artifact,) if isinstance(artifact, LoadedModel) else artifact.members
 	weights = (1.0,) if isinstance(artifact, LoadedModel) else artifact.weights
 	revision = content_id({"features": sample.feature_revision, "eligibility": eligibility_revision(eligibility)})

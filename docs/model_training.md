@@ -82,15 +82,38 @@ CPU training. For CUDA, it limits resident data plus shuffled-batch scratch to
 25% of currently free GPU memory, or the configured byte maximum if smaller.
 The rest is reserved for the model, optimizer, activations, and metrics. This is
 a conservative allowance, not a guarantee against a later training OOM. An
-oversized cache or allocation OOM falls back to streaming before fitting; forced
-`gpu` mode reports the failure instead. `streaming` preserves the previous loader.
-Resident mode does not use CPU worker processes or pinned batch buffers.
+oversized cache or allocation OOM in `auto` mode first falls back to a bounded
+GPU chunk cache (`selected=gpu_chunked`); forced `gpu` mode reports the failure
+instead. Unused CUDA allocator cache is released before rechecking the budget.
+The chunk holds the largest contiguous set of completed float32 samples that
+fits the data allowance after reserving batch buffers. It uploads on a cache
+miss, then serves covered samples from GPU slices or copies. Fixed GPU buffers
+are reused when the next required sample is outside the cached range. Training
+and evaluation share one chunk; a dataset switch invalidates its contents.
+Training groups each epoch's sampled indices by chunk, preserving their shuffled
+order within that chunk, and finishes all its batches before switching chunks.
+Chunk order follows the first occurrence in the epoch's sampled sequence.
+Each needed chunk is uploaded at most once per training epoch. Recency sampling
+retains its weighted draws and repetitions. Batches end at chunk boundaries,
+so an epoch may have additional partial batches. Evaluation retains its original
+sample order. Optimizer updates therefore differ from globally shuffled streaming
+or fully resident training. Prepared float32 chunks are backed by temporary memory-mapped files,
+so each sample is constructed once per fit and reused after GPU eviction.
+These files require disk space for the completed inputs and targets and are
+removed when the cache is released. The GPU cache persists across epochs and
+resident training stops. Chunk construction logs progress every five seconds;
+upload and preparation timings distinguish CPU work from GPU transfers.
+If even one sample plus batch buffers cannot fit, or reduced chunk allocations
+still fail, `auto` uses the original streaming loader. Explicit `streaming` and
+CPU training continue to use that loader. GPU caches do not use CPU workers.
 
 `[training data]` logs and the report's `batch_storage` record show the chosen
 mode, estimated data/scratch bytes, budget, preparation time, and fallback reason.
+Chunked mode also records `chunk_capacity`, `chunk_bytes`,
+`chunk_scratch_bytes`, cumulative `chunk_uploads`, and `training_order=within_chunk`.
 Final training evaluation reuses the same cache; holdout labels remain separate
 and only mature, eligible cases are included. Preprocessing is still fitted
-exclusively on training samples. Sampler order and generator consumption match
+exclusively on training samples. Generator consumption matches
 the previous loader, including checkpoint resume. Storage settings do not change
 checkpoint identities. Model operations may still copy noncontiguous views.
 

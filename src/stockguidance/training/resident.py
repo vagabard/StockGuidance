@@ -11,6 +11,7 @@ from stockguidance.datasets.prepared import ArrayTrainingDataset
 from stockguidance.datasets.training import TrainingDataset
 from stockguidance.features.specification import channel_key
 from stockguidance.training.batches import make_loader, recency_sampler
+from stockguidance.training.chunked import ChunkCache
 from stockguidance.training.configuration import BatchStorage, TrainingConfig
 
 if TYPE_CHECKING:
@@ -54,8 +55,11 @@ class BatchSource:
 	mode: str = "streaming"
 	inputs: Tensor | None = None
 	targets: Tensor | None = None
+	chunk_cache: ChunkCache | None = None
 
 	def loader(self, generator: torch.Generator, *, shuffle: bool, training: bool = False) -> Iterable[tuple[Tensor, Tensor]]:
+		if self.chunk_cache is not None:
+			return self.chunk_cache.loader(self.dataset, self.config, generator, shuffle=shuffle, training=training)
 		if self.inputs is None or self.targets is None:
 			return make_loader(self.dataset,self.config,generator,shuffle=shuffle,training=training)
 		sampler = recency_sampler(self.dataset,self.config,generator) if training and self.config.recency_sampling else None
@@ -174,6 +178,33 @@ def _build_resident_sources(plans: tuple[_Plan,...], config: TrainingConfig, dev
 	return tuple(sources)
 
 
+def _build_chunked_sources(plans: tuple[_Plan, ...], config: TrainingConfig, device: torch.device, budget: int, report: dict[str, Any]) -> tuple[BatchSource, ...] | None:
+	import torch
+	width = plans[0].input_width
+	tickers = plans[0].ticker_count
+	if any(p.input_width != width or p.ticker_count != tickers for p in plans):
+		raise ValueError("Chunked datasets must share input and output dimensions")
+	row_bytes = (width+tickers)*4
+	batch_rows = max(min(config.batch_size, len(p.dataset.eligible)) for p in plans)
+	# Allow both the previous yielded batch and the next assembled batch, plus
+	# GPU row indices. A single cache is shared by fitting and evaluation.
+	scratch = batch_rows*(2*row_bytes+8)
+	capacity = min(max(len(p.dataset.eligible) for p in plans), max(0, budget-scratch)//row_bytes)
+	cache: ChunkCache | None
+	while capacity > 0:
+		try:
+			cache = ChunkCache(capacity, width, tickers, device, report)
+		except torch.OutOfMemoryError:
+			cache = None
+		else:
+			report.update(selected="gpu_chunked", chunk_capacity=capacity, chunk_bytes=capacity*row_bytes,
+				chunk_scratch_bytes=scratch, chunk_uploads=0, training_order="within_chunk", modes=["chunked_cases"]*len(plans))
+			return tuple(BatchSource(p.dataset, config, "chunked_cases", chunk_cache=cache) for p in plans)
+		torch.cuda.empty_cache()
+		capacity //= 2
+	return None
+
+
 def prepare_batch_sources(datasets: tuple[TrainingCases,...], config: TrainingConfig, device: torch.device) -> tuple[tuple[BatchSource,...],dict[str,Any]]:
 	import torch
 
@@ -183,6 +214,13 @@ def prepare_batch_sources(datasets: tuple[TrainingCases,...], config: TrainingCo
 		report.update(reason=reason,preparation_seconds=perf_counter()-started)
 		print(f"[training data] selected=streaming; reason={reason}",file=sys.stderr,flush=True)
 		return tuple(BatchSource(dataset,config) for dataset in datasets),report
+	def chunked_or_streaming(reason: str) -> tuple[tuple[BatchSource,...],dict[str,Any]]:
+		sources = _build_chunked_sources(plans, config, device, budget, report)
+		if sources is None:
+			return streaming(reason + "; insufficient GPU space for a chunk and batch buffers")
+		report.update(reason=reason, preparation_seconds=perf_counter()-started)
+		print(f"[training data] selected=gpu_chunked; training_order=within_chunk; chunk_capacity={report['chunk_capacity']}; chunk_bytes={report['chunk_bytes']}; budget_bytes={budget}; reason={reason}", file=sys.stderr, flush=True)
+		return sources, report
 	if config.batch_storage is BatchStorage.STREAMING:
 		return streaming("streaming explicitly requested")
 	if device.type != "cuda":
@@ -193,12 +231,20 @@ def prepare_batch_sources(datasets: tuple[TrainingCases,...], config: TrainingCo
 	resident,scratch = _estimate(plans,config)
 	free,_ = torch.cuda.mem_get_info(device)
 	budget = min(free//4,config.gpu_data_max_bytes if config.gpu_data_max_bytes is not None else free//4)
+	if resident+scratch > budget:
+		# Completed fits leave reusable blocks in PyTorch's CUDA allocator.
+		# Driver free memory excludes those blocks; reclaim them before deciding
+		# that the next fit must rebuild and stream its inputs every epoch.
+		report["free_bytes_before_cache_release"] = free
+		torch.cuda.empty_cache()
+		free,_ = torch.cuda.mem_get_info(device)
+		budget = min(free//4,config.gpu_data_max_bytes if config.gpu_data_max_bytes is not None else free//4)
 	report.update(resident_bytes=resident,shuffle_scratch_bytes=scratch,budget_bytes=budget,free_bytes=free)
 	if resident+scratch > budget:
 		reason = f"resident data and shuffle scratch require {resident+scratch} bytes; GPU data budget is {budget} bytes"
 		if config.batch_storage is BatchStorage.GPU:
 			raise MemoryError(reason)
-		return streaming(reason)
+		return chunked_or_streaming(reason)
 	try:
 		sources = _build_resident_sources(plans,config,device)
 		torch.cuda.synchronize(device)
@@ -213,4 +259,4 @@ def prepare_batch_sources(datasets: tuple[TrainingCases,...], config: TrainingCo
 	# Leave the exception scope before releasing cached allocations so failed
 	# construction frames no longer retain partial GPU tensors.
 	torch.cuda.empty_cache()
-	return streaming("CUDA ran out of memory while preparing resident data")
+	return chunked_or_streaming("CUDA ran out of memory while preparing resident data")

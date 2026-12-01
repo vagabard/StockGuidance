@@ -71,6 +71,7 @@ def execute_simulation_trials(
 		run_id=f"epoch-{definition['epochs']}" if "checkpoint_index" in definition else f"trial{index}")
 		for index, definition in enumerate(definitions, 1)]
 	results: list[SimulationResult] = []
+	ensemble_members: dict[tuple[object, int], list[SimulationResult]] = {}
 	save_group(service, parent)
 	for definition, handle in zip(definitions, handles, strict=True):
 		print(f"[simulation trial] {handle.run_id}: date={definition.get('date_trial')}, seed={definition.get('seed_trial')}, epochs={definition.get('epochs')}", file=sys.stderr, flush=True)
@@ -96,6 +97,8 @@ def execute_simulation_trials(
 					return configuration, replace(options, epochs=int(str(item["epochs"])), simulate_every=None, checkpoint_path=None, resume_from=None, session=session)
 				checkpoint_results = execute_simulation_trials(service, handle, definitions_by_epoch, resolve_epoch)
 				results.extend(checkpoint_results.results)
+				for checkpoint_index, checkpoint_result in enumerate(checkpoint_results.results if checkpoint_results.report["complete"] else (), 1):
+					ensemble_members.setdefault((definition.get("date_trial"), checkpoint_index), []).append(checkpoint_result)
 				save_group(service, parent)
 				continue
 			if options.session is None and options.model_policy.value in ("train_then_simulate", "chronological_retrain") and options.checkpoint_path is None and options.resume_from is None:
@@ -108,10 +111,35 @@ def execute_simulation_trials(
 				training_runs=tuple((timing, replace(training, resident_model=None)) for timing, training in result.training_runs),
 				forecasts=tuple(replace(forecast, training=None if forecast.training is None else replace(forecast.training, resident_model=None)) for forecast in result.forecasts))
 			results.append(result)
+			if "checkpoint_index" not in definition:
+				ensemble_members.setdefault((definition.get("date_trial"), 0), []).append(result)
 			print(f"[simulation trial] {'complete' if result.complete else 'incomplete' if result.successful else 'failed'}: {len(result.training_runs)} fit(s); report {handle.reports_directory / 'simulation.json'}", file=sys.stderr, flush=True)
 		except Exception as error:
 			message = str(error) if isinstance(error, (PreparationRequired, RecommendationDateError)) else "Required trial preparation, training, simulation or reporting failed"
 			service.fail(handle.run_id, stage="trial", code=type(error).__name__, message=message)
 			print(f"[simulation trial] failed: {message}", file=sys.stderr, flush=True)
 		save_group(service, parent)
+	# Record a failed ensemble even when all member trials for a date failed.
+	for definition in definitions:
+		day = definition.get("date_trial")
+		if "checkpoint_index" not in definition and not any(key[0] == day for key in ensemble_members):
+			ensemble_members[(day, 0)] = []
+	from stockguidance.simulation.ensemble import simulate_ensemble
+	for (date_trial, checkpoint), members in ensemble_members.items():
+		expected = sum(item.get("date_trial") == date_trial for item in definitions)
+		if expected < 2:
+			continue
+		for method in ("score_sum", "rank_sum"):
+			handle = service.create(RunConfig(RunOperation.TRIAL,
+				{"date_trial": date_trial, "ensemble_method": method, "ensemble_size": expected, "checkpoint": checkpoint}, parent.run_id),
+				run_id=f"ensemble-{date_trial}-{checkpoint}-{method}")
+			service.start(handle.run_id)
+			try:
+				if len(members) != expected:
+					raise ValueError("Ensemble requires every requested member to succeed")
+				result = simulate_ensemble(tuple(members), method)
+				persist_simulation_result(service, handle, result)
+				results.append(result)
+			except Exception as error:
+				service.fail(handle.run_id, stage="ensemble", code=type(error).__name__, message=str(error))
 	return SimulationTrialsResult(save_group(service, parent, finalize=True), tuple(results))

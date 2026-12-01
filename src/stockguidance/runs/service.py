@@ -32,6 +32,8 @@ from stockguidance.runs.contracts import (
 
 
 _MANIFEST_NAME = "manifest.json"
+_SUMMARY_NAME = "manifest.summary.json"
+_LISTING_NAME = "manifest.listing.json"
 _LOCK_NAME = ".manifest.lock"
 _RESERVED_SECTIONS = frozenset({"identity", "resolution", "universe", "specifications", "provenance", "results"})
 _UNSET = object()
@@ -95,6 +97,71 @@ def _safe_json_load(path: Path) -> object:
 		return json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_constant)
 	except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
 		raise ValueError("Run manifest is missing, incomplete, or corrupt") from error
+
+
+def _summary_fields(fields: object) -> object:
+	if not isinstance(fields, dict) or not isinstance(fields.get("results"), dict):
+		return fields
+	return {**fields, "results": {key: value for key, value in fields["results"].items() if key in ("metrics", "reports")}}
+
+
+def _listing_fields(fields: object) -> object:
+	if not isinstance(fields, dict):
+		return fields
+	return {**fields, "configuration": {"original": {}, "resolved": None},
+		"identity": {}, "resolution": {}, "universe": {}, "specifications": {}, "provenance": {},
+		"artifacts": {"references": []}, "results": {},
+		"incomplete_report": {} if fields.get("incomplete_report") is not None else None}
+
+
+def _write_listing(path: Path, fields: object, signature: tuple[int, int]) -> None:
+	try:
+		atomic_write(path / _LISTING_NAME, encode_json({"schema": "run-listing-cache-1",
+			"manifest_size": signature[0], "manifest_mtime_ns": signature[1], "manifest": _listing_fields(fields)}))
+	except OSError:
+		pass
+
+
+def _write_summary(path: Path, fields: object, signature: tuple[int, int]) -> None:
+	"""A disposable acceleration file; the full manifest remains authoritative."""
+	try:
+		atomic_write(path / _SUMMARY_NAME, encode_json({"schema": "run-summary-cache-1",
+			"manifest_size": signature[0], "manifest_mtime_ns": signature[1], "manifest": _summary_fields(fields)}))
+	except OSError:
+		# Browsing a read-only run tree still works, without persistent caching.
+		pass
+	_write_listing(path, fields, signature)
+
+
+def _manifest_signature(path: Path) -> tuple[int, int]:
+	stat = (path / _MANIFEST_NAME).stat()
+	return stat.st_size, stat.st_mtime_ns
+
+
+def _load_summary(path: Path, *, refresh: bool = False, listing_only: bool = False) -> object:
+	try:
+		signature = _manifest_signature(path)
+	except OSError as error:
+		raise ValueError("Run manifest is missing, incomplete, or corrupt") from error
+	try:
+		cached = _safe_json_load(path / (_LISTING_NAME if listing_only else _SUMMARY_NAME))
+		if (not refresh and isinstance(cached, dict) and cached.get("schema") == ("run-listing-cache-1" if listing_only else "run-summary-cache-1")
+			and (cached.get("manifest_size"), cached.get("manifest_mtime_ns")) == signature
+			and isinstance(cached.get("manifest"), dict)):
+			return cached["manifest"]
+	except ValueError:
+		pass
+	fields = _listing_fields(_load_summary(path, refresh=refresh)) if listing_only else _summary_fields(_safe_json_load(path / _MANIFEST_NAME))
+	# Do not label old contents with a signature from a concurrent replacement.
+	try:
+		if signature == _manifest_signature(path):
+			if listing_only:
+				_write_listing(path, fields, signature)
+			else:
+				_write_summary(path, fields, signature)
+	except OSError:
+		pass
+	return fields
 
 
 def _git_identity(root: Path) -> dict[str, object]:
@@ -185,10 +252,13 @@ class RunDirectoryService:
 		path = self._run_directory(run_id)
 		if run_id in ancestors:
 			raise ValueError("Saved-run parent cycle detected")
-		fields = _safe_json_load(path / _MANIFEST_NAME)
-		if summary_only and isinstance(fields, dict) and isinstance(fields.get("results"), dict):
-			fields["results"] = {key: value for key, value in fields["results"].items() if key in ("metrics", "reports")}
-		manifest = RunManifest.from_mapping(fields)
+		fields = _load_summary(path) if summary_only else _safe_json_load(path / _MANIFEST_NAME)
+		try:
+			manifest = RunManifest.from_mapping(fields)
+		except ValueError:
+			if not summary_only:
+				raise
+			manifest = RunManifest.from_mapping(_load_summary(path, refresh=True))
 		if manifest.run_id != run_id:
 			raise ValueError("Manifest run ID does not match its directory")
 		expected_parent = run_id.rsplit("/", 1)[0] if "/" in run_id else None
@@ -229,13 +299,16 @@ class RunDirectoryService:
 					items.append(RunSummary(run_id, path, False, error="Run directory has no manifest"))
 				continue
 			try:
-				manifest = self.read(run_id)
+				manifest = self._listing_manifest(run_id)
 			except ValueError as error:
 				if include_invalid:
 					items.append(RunSummary(run_id, path, False, error="Invalid or incomplete run manifest"))
 				continue
 			items.append(RunSummary(run_id, path, True, manifest))
 		return tuple(items)
+
+	def _listing_manifest(self, run_id: str) -> RunManifest:
+		return self.read(run_id)
 
 	def children(self, parent_run_id: str, *, include_invalid: bool = False) -> tuple[RunSummary, ...]:
 		parent = self._run_directory(parent_run_id)
@@ -372,7 +445,9 @@ class RunDirectoryService:
 		return manifest
 
 	def _write_manifest(self, path: Path, manifest: RunManifest) -> None:
-		atomic_write(path / _MANIFEST_NAME, encode_json(manifest.to_mapping()))
+		fields = manifest.to_mapping()
+		atomic_write(path / _MANIFEST_NAME, encode_json(fields))
+		_write_summary(path, fields, _manifest_signature(path))
 
 	def _run_directory(self, run_id: str) -> Path:
 		_validate_run_id(run_id)

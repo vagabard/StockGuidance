@@ -25,12 +25,19 @@ def test_seed_trials_train_independent_models_and_save_actual_seeds(simulation, 
 		"model": training.pop("model"), "training": training}
 	path = tmp_path / "simulation.json"
 	path.write_text(json.dumps(simulation_json), encoding="utf-8")
-	assert cli.main(["--config", str(path), "--model-policy", "chronological_retrain", "--seedtrials", "3",
+	assert cli.main(["--config", str(path), "--model-policy", "chronological_retrain", "--ensemble-size", "3",
 		"--artifacts-directory", str(tmp_path / "unused"), "--runs-root", str(tmp_path / "runs")]) == 0
 	report = json.loads(capsys.readouterr().out)
-	assert report["complete"] and len(report["children"]) == 3
+	assert report["complete"] and len(report["children"]) == 5
 	service = RunDirectoryService(tmp_path / "runs")
-	children = service.children(report["run_id"])
+	ensembles = [c for c in service.children(report["run_id"]) if "ensemble_method" in c.manifest.original_configuration]
+	assert {c.manifest.original_configuration["ensemble_method"] for c in ensembles} == {"score_sum", "rank_sum"}
+	for child in ensembles:
+		payload = json.loads((child.path / "reports" / "simulation.json").read_text())
+		assert payload["complete"]
+		assert not payload["training_runs"]
+		assert payload["decisions"]
+	children = [c for c in service.children(report["run_id"]) if "ensemble_method" not in c.manifest.original_configuration]
 	assert {c.manifest.resolved_configuration["training_seed"] for c in children} == {training["seed"] + i for i in range(3)}
 	for child in children:
 		assert child.manifest.operation is RunOperation.TRIAL
@@ -39,7 +46,7 @@ def test_seed_trials_train_independent_models_and_save_actual_seeds(simulation, 
 	assert not (tmp_path / "unused").exists()
 	document = load_report(service.handle(report["run_id"]).reports_directory / "group.json")
 	assert document.kind is ReportKind.GROUP
-	assert len(group_rows(document)) == 3
+	assert len(group_rows(document)) == 5
 	assert inspect_saved_run(service, report["run_id"]).report_error is None
 
 
@@ -58,7 +65,7 @@ def test_date_trials_for_fixed_models_use_distinct_sessions_and_saved_dates(simu
 	assert (tmp_path / "dates.json").read_bytes() == saved
 
 
-@pytest.mark.parametrize("flags", [["--datetrials", "0"], ["--seedtrials", "0"], ["--seedtrials", "-1"]])
+@pytest.mark.parametrize("flags", [["--datetrials", "0"], ["--ensemble-size", "0"], ["--ensemble-size", "-1"]])
 def test_invalid_trial_counts_fail_before_execution(flags):
 	with pytest.raises(SystemExit) as error:
 		cli.parse_args(["--start-date", "-1y", *flags])
@@ -67,7 +74,7 @@ def test_invalid_trial_counts_fail_before_execution(flags):
 
 def test_seed_trials_reject_a_fixed_artifact_before_execution():
 	with pytest.raises(SystemExit) as error:
-		cli.parse_args(["--artifact", "model.sgmodel", "--seedtrials", "2"])
+		cli.parse_args(["--artifact", "model.sgmodel", "--ensemble-size", "2"])
 	assert error.value.code == 2
 
 
@@ -86,10 +93,10 @@ def test_date_and_seed_counts_form_the_full_product(simulation, tmp_path, monkey
 		return simulation.run()
 	monkeypatch.setattr(simulation_experiment, "resolve_simulation", resolve)
 	monkeypatch.setattr(simulation_runtime, "_assemble_and_simulate", assemble)
-	assert cli.main(["--start-date=-1y", "--datetrials", "2", "--seedtrials", "3", "--date-start", "2024-07-02",
+	assert cli.main(["--start-date=-1y", "--datetrials", "2", "--ensemble-size", "3", "--date-start", "2024-07-02",
 		"--date-end", "2024-07-03", "--simulation-period", "2d", "--runs-root", str(tmp_path / "runs")]) == 0
 	report = json.loads(capsys.readouterr().out)
-	assert report["complete"] and len(report["children"]) == 6
+	assert report["complete"] and len(report["children"]) == 10
 	assert prepared == ["2024-07-02"] * 3 + ["2024-07-03"] * 3
 	assert [seed for seed, _ in fitted] == [simulation.configuration.seed+i for i in (0,1,2,0,1,2)]
 	assert len({path for _, path in fitted}) == 6

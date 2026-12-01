@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import replace
 from decimal import Decimal
+from math import isfinite
 from time import perf_counter
 import sys
 from typing import Any, Iterator
@@ -208,6 +209,8 @@ def load_prepared_history(
 					raise ValueError("Explicit selection contains an unknown ticker ID")
 				if not candidates:
 					raise ValueError("Endpoint coverage produced an empty ticker universe")
+				# With no universe filters, sparse coverage can be measured during loading.
+				defer_coverage = sparse and filters == UniverseFilters() and not settings.trim_percent
 				original = candidates
 				exclusions: dict[str, list[int]] = {}
 				coverage_gaps: dict[str, list[int]] = {}
@@ -232,6 +235,9 @@ def load_prepared_history(
 								f"{key} preparation is incomplete for {len(missing)} of {len(scope_ids)} required sessions "
 								f"({scope[0].session_date} through {scope[-1].session_date}); missing completion metadata: [{preview}]. "
 								"Run update_market_data with the required dates and z-score windows")
+					if defer_coverage:
+						coverage_gaps[key] = []
+						continue
 					counts: dict[int,int] = {}
 					for offset in range(0,len(candidates),batch_size):
 						batch = candidates[offset:offset+batch_size]
@@ -307,7 +313,7 @@ def load_prepared_history(
 						seen = np.zeros((len(sessions),len(batch)),dtype=bool)
 						batch_index = {t:i for i,t in enumerate(batch)}
 						quality_column = "state_id" if table==prices else "quality_flags"
-						for day,ticker,value,flag in rows(f"SELECT date_id,ticker_id,{column},{quality_column} FROM {table} WHERE ticker_id IN ({marks(batch)}) AND date_id IN ({marks(scope_ids)}) AND {predicate} ORDER BY date_id,ticker_id", (*batch,*scope_ids), f"{key} load batch {offset//batch_size+1}"):
+						for day,ticker,value,flag in rows(f"SELECT date_id,ticker_id,{column},{quality_column} FROM {table} WHERE ticker_id IN ({marks(batch)}) AND date_id IN ({marks(scope_ids)}) AND {predicate}", (*batch,*scope_ids), f"{key} load batch {offset//batch_size+1}"):
 							day,ticker = int(day),int(ticker)
 							if day not in scope_set or ticker not in batch_ids:
 								raise ValueError("Bulk query returned an unexpected session/ticker key")
@@ -316,15 +322,19 @@ def load_prepared_history(
 								raise ValueError("Bulk query returned a duplicate session/ticker key")
 							seen[i,batch_index[ticker]] = True
 							value = float(value)
-							if not np.isfinite(value):
+							if not isfinite(value):
 								raise ValueError("Bulk query returned a non-finite value")
 							arrays[key][i,j] = value
 							quality[i,j] |= int(QualityFlag.INTERPOLATED_SINGLE) if table==prices and int(flag)==4 else 0 if table==prices else int(flag)
+						if defer_coverage:
+							counts = seen.sum(axis=0)
+							coverage_gaps[key].extend(t for j,t in enumerate(batch) if counts[j] != len(scope_ids))
 						if not preserve_universe and not sparse and int(seen.sum()) != len(scope_ids)*len(batch):
 							raise ValueError("Bulk query omitted a selected session/ticker key")
 		with timer.phase("history identity"):
 			selected_features = replace(features,ticker_ids=candidates)
-			selection_result = {"schema":"prepared-universe-1", "selection_mode":"explicit_subset" if settings.tickers or settings.ticker_ids else "any_in_range" if all_tickers else "stable_id", "ticker_ids":list(candidates), "ticker_labels":[identities[t] for t in candidates], "candidate_count":len(original), "selected_count":len(candidates), "exclusions":exclusions, "excluded_ids":[t for t in original if t not in set(candidates)], "excluded_labels":[identities[t] for t in original if t not in set(candidates)], "coverage_required_sessions":len(sessions)}
+			selected_ids = set(candidates)
+			selection_result = {"schema":"prepared-universe-1", "selection_mode":"explicit_subset" if settings.tickers or settings.ticker_ids else "any_in_range" if all_tickers else "stable_id", "ticker_ids":list(candidates), "ticker_labels":[identities[t] for t in candidates], "candidate_count":len(original), "selected_count":len(candidates), "exclusions":exclusions, "excluded_ids":[t for t in original if t not in selected_ids], "excluded_labels":[identities[t] for t in original if t not in selected_ids], "coverage_required_sessions":len(sessions)}
 			selection_result.update(all_tickers=all_tickers, missing_history=features.missing_history.value, universe_preserved=preserve_universe, coverage_gaps=coverage_gaps)
 			history = PreparedHistory(source.identity,calendar,sessions,selected_features,target,arrays,quality,selection_result,timer.values)
 			selection_result["data_version"] = getattr(history,"revision")

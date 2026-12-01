@@ -198,7 +198,7 @@ def test_post_training_failure_reports_phase_and_original_exception(training,tmp
 		train_model(dataset,replace(config,epochs=1),tmp_path/"model.sgmodel",checkpoint_path=checkpoint)
 	output = capsys.readouterr()
 	assert output.out == ""
-	assert "Training epoch 1/1:" in output.err
+	assert "Training epochs 1-1/1:" in output.err
 	assert f"[training] {phase}: failed after" in output.err
 	assert "Traceback (most recent call last):" in output.err
 	assert "RuntimeError: fixture post-training failure" in output.err
