@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import replace
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from math import isfinite
 from time import perf_counter
@@ -34,6 +35,60 @@ from stockguidance.database.preparation import VOLUME_CALCULATION_VERSION
 
 def marks(values: Any) -> str:
 	return ",".join("%s" for _ in values)
+
+
+@dataclass
+class _HistoryCache:
+	key: object = None
+	history: PreparedHistory | None = None
+
+
+_history_cache: ContextVar[_HistoryCache | None] = ContextVar("prepared_history_cache", default=None)
+
+
+@contextmanager
+def reuse_prepared_history() -> Iterator[None]:
+	"""Share one immutable history within a trial group, including nested epochs.
+
+	This deliberately freezes the first matching database snapshot for the group.
+	A different preparation replaces the entry; leaving the group releases it.
+	"""
+	if _history_cache.get() is not None:
+		yield
+		return
+	token = _history_cache.set(_HistoryCache())
+	try:
+		yield
+	finally:
+		_history_cache.reset(token)
+
+
+def membership_date_predicate(values: tuple[int, ...], *, column: str = "p.date_id") -> tuple[str, tuple[int, ...]]:
+	"""Match exactly the requested IDs using inclusive consecutive runs."""
+	ordered = sorted(set(values))
+	if not ordered:
+		return "1=0", ()
+	clauses: list[str] = []
+	parameters: list[int] = []
+	start = end = ordered[0]
+	for value in ordered[1:]:
+		if value == end+1:
+			end = value
+			continue
+		if start == end:
+			clauses.append(f"{column}=%s")
+			parameters.append(start)
+		else:
+			clauses.append(f"({column}>=%s AND {column}<=%s)")
+			parameters.extend((start, end))
+		start = end = value
+	if start == end:
+		clauses.append(f"{column}=%s")
+		parameters.append(start)
+	else:
+		clauses.append(f"({column}>=%s AND {column}<=%s)")
+		parameters.extend((start, end))
+	return "(" + " OR ".join(clauses) + ")", tuple(parameters)
 
 
 class PreparationRequired(ValueError):
@@ -101,6 +156,13 @@ def load_prepared_history(
 	all_tickers = options is not None and options.all_tickers
 	if all_tickers and not sparse:
 		raise ValueError("all_tickers requires features.missing_history=zero_fill")
+	cache = _history_cache.get()
+	cache_key = (source, type(connect), calendar.calendar_id, calendar.version, calendar.start, calendar.end,
+		decisions, features, target, label_decisions, extra_sessions, selection, filters, filter_cutoff,
+		transaction_sessions, table_names, batch_size, fetch_size, max_array_bytes, options, preserve_universe)
+	if cache is not None and cache.history is not None and cache.key == cache_key:
+		print("[data] reuse prepared history: matching trial-group snapshot", file=sys.stderr, flush=True)
+		return cache.history
 	timer = Timings()
 	timer.values.update(ticker_batch_size=batch_size,fetch_rows=fetch_size,max_array_bytes=max_array_bytes)
 	with timer.phase("total preparation"):
@@ -191,8 +253,8 @@ def load_prepared_history(
 					identity_parameters = settings.tickers
 				elif all_tickers:
 					membership_ids = tuple(date_ids[str(s.session_date)] for s in sessions if decisions[0].entry_session.sequence <= s.sequence <= decisions[-1].entry_session.sequence)
-					identity_where = f" WHERE EXISTS (SELECT 1 FROM {prices} p WHERE p.ticker_id=t.id AND p.date_id IN ({marks(membership_ids)}) AND p.state_id IN (1,4) AND p.close>0)"
-					identity_parameters = membership_ids
+					membership_predicate, identity_parameters = membership_date_predicate(membership_ids)
+					identity_where = f" WHERE EXISTS (SELECT 1 FROM {prices} p WHERE p.ticker_id=t.id AND {membership_predicate} AND p.state_id IN (1,4) AND p.close>0)"
 				else:
 					# Endpoint probes discard inactive symbols before full coverage scans.
 					identity_where = f" WHERE EXISTS (SELECT 1 FROM {prices} p WHERE p.ticker_id=t.id AND p.date_id=%s AND p.state_id IN (1,4) AND p.close>0) AND EXISTS (SELECT 1 FROM {prices} p WHERE p.ticker_id=t.id AND p.date_id=%s AND p.state_id IN (1,4) AND p.close>0)"
@@ -217,17 +279,19 @@ def load_prepared_history(
 				# Each field's aggregate returns at most one row per candidate.
 				for key, (table, column, predicate, scope) in fields.items():
 					scope_ids = tuple(date_ids[str(s.session_date)] for s in scope)
+					date_predicate, date_parameters = membership_date_predicate(scope_ids, column="date_id")
 					if table != prices:
 						series = quote_identifier(names.table(TableRole.ZSCORE_SESSIONS))
 						stored_channel = next(c for c in features.feature_order if channel_key(c)==key)
 						assert isinstance(stored_channel,(PriceZScore,PriceDeltaZScore,VolumeZScore))
 						family = "price" if isinstance(stored_channel,PriceZScore) else "price_delta" if isinstance(stored_channel,PriceDeltaZScore) else "volume"
 						definition = ZScoreSeriesDefinition(source_key(source.identity),calendar.calendar_id,ZScoreFamily(family),stored_channel.window,VOLUME_CALCULATION_VERSION if family=="volume" else CALCULATION_VERSION,FLOAT32_PRECISION,DELTA_DEFINITION if family=="price_delta" else "not_applicable")
-						complete = list(rows(f"SELECT COUNT(*) FROM {series} WHERE series_key=%s AND date_id IN ({marks(scope_ids)})", (definition.series_key, *scope_ids), f"{key} preparation"))
+						complete = list(rows(f"SELECT COUNT(*) FROM {series} WHERE series_key=%s AND {date_predicate}", (definition.series_key, *date_parameters), f"{key} preparation"))
 						if not sparse and int(complete[0][0]) != len(scope_ids):
+							missing_predicate, missing_parameters = membership_date_predicate(scope_ids, column="d.id")
 							missing = tuple(str(r[0]) for r in rows(
-								f"SELECT d.transaction_date FROM {date_table} d LEFT JOIN {series} z ON z.date_id=d.id AND z.series_key=%s WHERE d.id IN ({marks(scope_ids)}) AND z.date_id IS NULL ORDER BY d.transaction_date",
-								(definition.series_key, *scope_ids), f"{key} missing preparation dates"))
+								f"SELECT d.transaction_date FROM {date_table} d LEFT JOIN {series} z ON z.date_id=d.id AND z.series_key=%s WHERE {missing_predicate} AND z.date_id IS NULL ORDER BY d.transaction_date",
+								(definition.series_key, *missing_parameters), f"{key} missing preparation dates"))
 							preview = ", ".join(missing[:10])
 							if len(missing) > 10:
 								preview += f", ... ({len(missing)-10} more; last {missing[-1]})"
@@ -241,7 +305,7 @@ def load_prepared_history(
 					counts: dict[int,int] = {}
 					for offset in range(0,len(candidates),batch_size):
 						batch = candidates[offset:offset+batch_size]
-						counts.update((int(r[0]),int(r[1])) for r in rows(f"SELECT ticker_id,COUNT(*) FROM {table} WHERE ticker_id IN ({marks(batch)}) AND date_id IN ({marks(scope_ids)}) AND {predicate} GROUP BY ticker_id", (*batch,*scope_ids), f"{key} coverage batch {offset//batch_size+1}"))
+						counts.update((int(r[0]),int(r[1])) for r in rows(f"SELECT ticker_id,COUNT(*) FROM {table} WHERE ticker_id IN ({marks(batch)}) AND {date_predicate} AND {predicate} GROUP BY ticker_id", (*batch,*date_parameters), f"{key} coverage batch {offset//batch_size+1}"))
 					missing_tickers = [t for t in candidates if counts.get(t,0)!=len(scope_ids)]
 					if preserve_universe or sparse:
 						coverage_gaps[key] = missing_tickers
@@ -306,6 +370,7 @@ def load_prepared_history(
 			with timer.phase("bulk loading"):
 				for key,(table,column,predicate,scope) in fields.items():
 					scope_ids = tuple(date_ids[str(s.session_date)] for s in scope)
+					date_predicate, date_parameters = membership_date_predicate(scope_ids, column="date_id")
 					for offset in range(0,len(candidates),batch_size):
 						batch = candidates[offset:offset+batch_size]
 						batch_ids = set(batch)
@@ -313,7 +378,7 @@ def load_prepared_history(
 						seen = np.zeros((len(sessions),len(batch)),dtype=bool)
 						batch_index = {t:i for i,t in enumerate(batch)}
 						quality_column = "state_id" if table==prices else "quality_flags"
-						for day,ticker,value,flag in rows(f"SELECT date_id,ticker_id,{column},{quality_column} FROM {table} WHERE ticker_id IN ({marks(batch)}) AND date_id IN ({marks(scope_ids)}) AND {predicate}", (*batch,*scope_ids), f"{key} load batch {offset//batch_size+1}"):
+						for day,ticker,value,flag in rows(f"SELECT date_id,ticker_id,{column},{quality_column} FROM {table} WHERE ticker_id IN ({marks(batch)}) AND {date_predicate} AND {predicate}", (*batch,*date_parameters), f"{key} load batch {offset//batch_size+1}"):
 							day,ticker = int(day),int(ticker)
 							if day not in scope_set or ticker not in batch_ids:
 								raise ValueError("Bulk query returned an unexpected session/ticker key")
@@ -338,4 +403,6 @@ def load_prepared_history(
 			selection_result.update(all_tickers=all_tickers, missing_history=features.missing_history.value, universe_preserved=preserve_universe, coverage_gaps=coverage_gaps)
 			history = PreparedHistory(source.identity,calendar,sessions,selected_features,target,arrays,quality,selection_result,timer.values)
 			selection_result["data_version"] = getattr(history,"revision")
+	if cache is not None:
+		cache.key, cache.history = cache_key, history
 	return history

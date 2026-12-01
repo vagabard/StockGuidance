@@ -596,7 +596,8 @@ def test_sparse_history_union_presence_and_missing_targets(prepared_store):
 	assert result.artifact is not None
 
 
-def test_sparse_sweep_excludes_unavailable_tickers_without_skipping_decisions(prepared_store, tmp_path, monkeypatch, fitted_models):
+@pytest.mark.parametrize("simulate_every", [None, 1])
+def test_sparse_sweep_excludes_unavailable_tickers_without_skipping_decisions(prepared_store, tmp_path, monkeypatch, fitted_models, simulate_every):
 	import json
 	from stockguidance.database.table_names import load_table_names
 	from stockguidance.workflows import flexible_recommendation, flexible_simulation, simulation_runtime
@@ -613,11 +614,16 @@ def test_sparse_sweep_excludes_unavailable_tickers_without_skipping_decisions(pr
 		db.sql("UPDATE raw_stock_data SET transactions=NULL WHERE ticker_id=17 AND date_id=?", (session.sequence,))
 	config = tmp_path / "sparse.json"
 	config.write_text(json.dumps({"features":{"lookback_sessions":1,"channels":["relative_close","present"],"missing_history":"zero_fill"}, "data_loading":{"all_tickers":True}, "training":{"epochs":1,"device":"cpu"}}))
-	plan = run_sweep(SweepOptions(tmp_path / "dates.json", ("3d",), hidden_layers=((2,),),
-		simulation=SimulationSetup(config=config, simulation_period=5, top_k=1, allocation_policy="staggered_halves"),
+	db.statements.clear()
+	plan = run_sweep(SweepOptions(tmp_path / "dates.json", ("3d",), hidden_layers=((2,),), ensemble_size=2,
+		simulation=SimulationSetup(config=config, simulation_period=5, top_k=1, allocation_policy="staggered_halves", epochs=2, simulate_every=simulate_every),
 		date_start="2024-07-05", date_end="2024-07-05", datetrials=1, output_directory=tmp_path / "sweep"))
 	assert plan["complete"]
-	path, = (tmp_path / "sweep").glob("*/trial1/reports/simulation.json")
+	# Ensemble members and their epoch checkpoints must share one bulk load.
+	assert len([sql for sql, _ in db.statements if sql.startswith("SELECT date_id,ticker_id,close,")]) == 1
+	assert len({id(model.model) for model in fitted_models.values()}) == 2
+	pattern = "*/trial1/reports/simulation.json" if simulate_every is None else "*/trial1/epoch-2/reports/simulation.json"
+	path, = (tmp_path / "sweep").glob(pattern)
 	report = json.loads(path.read_text())
 	assert report["successful"] and report["complete"]
 	assert report["features"]["ticker_ids"] == [3,17,29]
@@ -655,3 +661,60 @@ def test_sparse_coverage_from_load_matches_aggregate_reference(prepared_store, m
 		np.testing.assert_array_equal(actual.fields[key], reference.fields[key])
 	assert not any("GROUP BY ticker_id" in sql for sql, _ in db.statements)
 	assert not any("ORDER BY" in sql for sql, _ in db.statements if sql.startswith("SELECT date_id,ticker_id,"))
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_range_coverage_and_load_exclude_unrequested_ids_in_gaps(prepared_store, sparse):
+	import sqlite3
+	from stockguidance.features.specification import MissingHistoryPolicy
+
+	source, db, calendar, sessions, decisions, features = prepared_store
+	table = seed_zscores(prepared_store)
+	features = FeatureSpecV2(features.ticker_ids, 2, (PriceZScore(2), "raw_volume"),
+		missing_history=MissingHistoryPolicy.ZERO_FILL if sparse else MissingHistoryPolicy.UNAVAILABLE,
+		adjustment=features.adjustment)
+	reference = load_prepared_history(source, db, calendar, decisions, features, TargetSpec())
+	# Keep dates unchanged while moving every database key to an even number.
+	with sqlite3.connect(db.path) as connection:
+		for name, column in (("transaction_dates", "id"), ("raw_stock_data", "date_id"),
+			(table, "date_id"), ("stockguidance_zscore_sessions", "date_id")):
+			connection.execute(f"UPDATE {name} SET {column}=-{column}")
+			connection.execute(f"UPDATE {name} SET {column}=-2*{column}")
+		gap = 2*sessions[3].sequence+1
+		connection.execute("INSERT INTO transaction_dates (id,transaction_date,raw_complete,raw_revision) VALUES (?,'2030-01-02',1,?)", (gap, "b"*64))
+		for ticker in features.ticker_ids:
+			connection.execute("INSERT INTO raw_stock_data (ticker_id,date_id,close,volume,state_id) VALUES (?,?,999,999,1)", (ticker, gap))
+			connection.execute(f"INSERT INTO {table} (date_id,ticker_id,zscore,status,quality_flags,gap_length,provenance) VALUES (?,?,999,0,0,0,'[]')", (gap, ticker))
+	db.statements.clear()
+	actual = load_prepared_history(source, db, calendar, decisions, features, TargetSpec(), batch_size=1)
+	assert actual.selection == reference.selection
+	assert actual.revision == reference.revision
+	for key in actual.fields:
+		np.testing.assert_array_equal(actual.fields[key], reference.fields[key])
+	for sql, _ in db.statements:
+		if "GROUP BY ticker_id" in sql or sql.startswith("SELECT date_id,ticker_id,"):
+			assert "date_id IN" not in sql
+
+
+def test_history_cache_is_scoped_and_matches_full_preparation_request(prepared_store):
+	from stockguidance.database.prepared_history import reuse_prepared_history
+	db = prepared_store[1]
+	with reuse_prepared_history():
+		first = load(prepared_store)
+		db.statements.clear()
+		with reuse_prepared_history():
+			assert load(prepared_store) is first
+		assert not db.statements
+		# A new date scope must load its own snapshot and replace the entry.
+		changed = load(prepared_store, extra_sessions=prepared_store[3])
+		assert changed is not first and db.statements
+		db.statements.clear()
+		assert load(prepared_store, extra_sessions=prepared_store[3]) is changed
+		assert not db.statements
+		with pytest.raises(MemoryError):
+			load(prepared_store, max_array_bytes=1)
+		# A failed preparation must not publish a partial cache entry.
+		assert load(prepared_store, extra_sessions=prepared_store[3]) is changed
+	db.statements.clear()
+	assert load(prepared_store, extra_sessions=prepared_store[3]) is not changed
+	assert db.statements

@@ -267,6 +267,16 @@ on the same dates. Each member trains a fresh model and starts with fresh
 capital. Multiple seed trials require a training-based policy; fixed artifacts
 already have a fixed training seed.
 
+Within a trial group, matching preparation requests reuse the first loaded
+history in memory, including coverage selection, field arrays, quality flags,
+and data identity. Each member still trains its own model and optimizer.
+Seed members for the same dates also share one execution audit cutoff.
+The cache includes the source, calendar, decisions, features, target, selection,
+filters, and loading options; a different request replaces the cached history.
+Only one history is cached, it is released when the group ends, and it is not
+saved between commands. Database changes during the group do not refresh a
+matching cached snapshot. Reuse prints `[data] reuse prepared history`.
+
 `--datetrials N` samples N distinct historical exchange sessions, using
 `--date-start` / `--date-end` as the inclusive sampling window (default last
 year). Each sampled session is immediately before evaluation. For flexible

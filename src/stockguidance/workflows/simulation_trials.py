@@ -1,11 +1,12 @@
 """One simulation parameter set, with independent date/seed trials."""
 
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime
 import sys
 from secrets import randbits
 from typing import Callable
 
-from stockguidance.database.prepared_history import PreparationRequired
+from stockguidance.database.prepared_history import PreparationRequired, reuse_prepared_history
 from stockguidance.config.training import decode_training_configuration
 from stockguidance.recommendations.resolution import RecommendationDateError
 from stockguidance.runs.contracts import RunConfig, RunOperation
@@ -64,6 +65,16 @@ def execute_simulation_trials(
 	service: RunDirectoryService, parent: RunHandle, definitions: tuple[dict[str, object], ...],
 	resolve: Callable[[dict[str, object]], tuple[SimulationConfiguration, SimulationOptions]],
 ) -> SimulationTrialsResult:
+	# Resolve can load history before a TrainingSession exists. Keep the cache
+	# around resolution and execution, and share it with nested epoch trials.
+	with reuse_prepared_history():
+		return _execute_simulation_trials(service, parent, definitions, resolve)
+
+
+def _execute_simulation_trials(
+	service: RunDirectoryService, parent: RunHandle, definitions: tuple[dict[str, object], ...],
+	resolve: Callable[[dict[str, object]], tuple[SimulationConfiguration, SimulationOptions]],
+) -> SimulationTrialsResult:
 	"""Create every trial before execution; persist failures and continue the matrix."""
 	from stockguidance.workflows.simulation_runtime import _assemble_and_simulate
 
@@ -71,6 +82,7 @@ def execute_simulation_trials(
 		run_id=f"epoch-{definition['epochs']}" if "checkpoint_index" in definition else f"trial{index}")
 		for index, definition in enumerate(definitions, 1)]
 	results: list[SimulationResult] = []
+	audit_cutoffs: dict[object, datetime] = {}
 	ensemble_members: dict[tuple[object, int], list[SimulationResult]] = {}
 	save_group(service, parent)
 	for definition, handle in zip(definitions, handles, strict=True):
@@ -78,6 +90,12 @@ def execute_simulation_trials(
 		service.start(handle.run_id)
 		try:
 			configuration, options = resolve(definition)
+			# Seed members must use one execution cutoff as well as one data
+			# snapshot; resolving each member can otherwise supply a later now().
+			if "seed_trial" in definition:
+				date_key = (definition.get("date_trial"), configuration.source, configuration.start, configuration.end)
+				cutoff = audit_cutoffs.setdefault(date_key, configuration.audit_cutoff)
+				configuration = replace(configuration, audit_cutoff=cutoff)
 			configuration = trial_configuration(configuration, int(str(definition.get("seed_offset", 0))), options.epochs, recency_decay=options.recency_decay)
 			if options.artifacts_directory is not None:
 				options = replace(options, artifacts_directory=handle.artifacts_directory)
