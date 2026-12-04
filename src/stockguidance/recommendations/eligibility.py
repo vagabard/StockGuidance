@@ -23,12 +23,16 @@ class LiquidityObservation:
 	transactions: int
 	timing: ObservationTiming
 	revision: str
+	interior_missing_sessions: int = 0
+	observed_span_sessions: int = 0
 
 	def __post_init__(self) -> None:
 		require_positive_int(self.ticker_id, "liquidity ticker ID")
 		if type(self.transactions) is not int or self.transactions < 0 or not isinstance(self.timing, ObservationTiming):
 			raise ValueError("Liquidity requires a valid count and observation timing")
 		require_text(self.revision, "liquidity revision")
+		if any(type(value) is not int or value < 0 for value in (self.interior_missing_sessions, self.observed_span_sessions)) or self.interior_missing_sessions > self.observed_span_sessions:
+			raise ValueError("Invalid interior history coverage counts")
 
 
 class EligibilityState(StrEnum):
@@ -61,7 +65,8 @@ def assess_eligibility(ticker_ids: tuple[int, ...], policy: EligibilityPolicy, t
 		raise ValueError("Liquidity observations must be an immutable typed tuple")
 	if not isinstance(availability_policy, AvailabilityPolicy):
 		raise ValueError("Eligibility requires a typed availability policy")
-	if len({item.ticker_id for item in observations}) != len(observations) or any(item.ticker_id not in ticker_ids for item in observations):
+	ticker_scope = set(ticker_ids)
+	if len({item.ticker_id for item in observations}) != len(observations) or any(item.ticker_id not in ticker_scope for item in observations):
 		raise ValueError("Liquidity observations contain duplicate or unexpected ticker IDs")
 	by_ticker = {item.ticker_id: item for item in observations}
 	result: list[TickerEligibility] = []
@@ -70,10 +75,10 @@ def assess_eligibility(ticker_ids: tuple[int, ...], policy: EligibilityPolicy, t
 		if observation is None or observation.timing.session != timing.previous_session or not availability_policy.observation_available_at(observation.timing, timing.decision_cutoff, publication):
 			result.append(TickerEligibility(ticker_id, EligibilityState.UNAVAILABLE, "Required previous-session transaction count is unavailable by the decision cutoff", None))
 		else:
-			allowed = observation.transactions >= policy.minimum_transactions
-			result.append(TickerEligibility(ticker_id, EligibilityState.ELIGIBLE if allowed else EligibilityState.INELIGIBLE, "Previous-session transaction count meets the minimum" if allowed else "Previous-session transaction count is below the minimum", observation))
+			allowed = observation.transactions >= policy.minimum_transactions and observation.interior_missing_sessions == 0
+			result.append(TickerEligibility(ticker_id, EligibilityState.ELIGIBLE if allowed else EligibilityState.INELIGIBLE, "Previous-session transaction count meets the minimum" if allowed else ("History contains interior missing sessions" if observation.interior_missing_sessions else "Previous-session transaction count is below the minimum"), observation))
 	return tuple(result)
 
 
 def eligibility_revision(assessment: tuple[TickerEligibility, ...]) -> str:
-	return content_id([{"ticker_id": item.ticker_id, "state": item.state.value, "transactions": None if item.observation is None else item.observation.transactions, "revision": None if item.observation is None else item.observation.revision, "available_at": None if item.observation is None else item.observation.timing.available_at.isoformat()} for item in assessment])
+	return content_id([{"ticker_id": item.ticker_id, "state": item.state.value, "transactions": None if item.observation is None else item.observation.transactions, "interior_missing_sessions": None if item.observation is None else item.observation.interior_missing_sessions, "observed_span_sessions": None if item.observation is None else item.observation.observed_span_sessions, "revision": None if item.observation is None else item.observation.revision, "available_at": None if item.observation is None else item.observation.timing.available_at.isoformat()} for item in assessment])

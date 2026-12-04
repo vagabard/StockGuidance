@@ -71,7 +71,7 @@ def _sections(result: SimulationResult, report: Mapping[str, object]) -> dict[st
 			"predictions": {"schema": "simulation-decision-scores-1", "rows": decisions, "scope": "ordered_model_universe_before_top_k"},
 			"eligibility": tuple(eligibility),
 			"exclusions": [item for item in eligibility if item.get("state") != "eligible"],
-			"metrics": {"successful": result.successful, "complete": result.complete,
+			"metrics": {"successful": result.successful, "complete": result.complete, "portfolio_complete": result.portfolio_complete,
 				"initial_capital": str(result.request.initial_capital),
 				"total_return": None if not result.valuations else str(result.valuations[-1].total_equity / result.request.initial_capital - 1),
 				"final_equity": None if not result.valuations else str(result.valuations[-1].total_equity), "training_runs": len(result.training_runs),

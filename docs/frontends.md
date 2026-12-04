@@ -254,6 +254,14 @@ referenced report only. It never loads a model or starts replay/rerun.
 & $stockguidancePython -m streamlit run src/stockguidance/viewers/artifacts.py
 ```
 
+Install the optional viewer dependencies into the interpreter used to launch
+Streamlit, from the repository root:
+
+```powershell
+& $stockguidancePython -m pip install -e '.[viewers]'
+```
+
+Direct file launches also resolve the local `src` package in source checkouts.
 The optional `viewers` dependency supplies Streamlit. UI imports are lazy and
 the explicit report path field remains available. The saved-run surface accepts
 a runs-root override and filters by operation/status; child attempts are shown

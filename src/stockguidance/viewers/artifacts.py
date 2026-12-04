@@ -1,4 +1,9 @@
 from pathlib import Path
+import sys
+
+# Streamlit executes this file directly, including in uninstalled source checkouts.
+if not __package__:
+	sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from stockguidance.artifacts.contracts import ArtifactReference
 from stockguidance.reporting.artifacts import artifact_payload

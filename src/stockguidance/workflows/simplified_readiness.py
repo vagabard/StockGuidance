@@ -389,6 +389,17 @@ class SimplifiedEligibilityRepository(EligibilityRepository):
 				(date_id, *query.ticker_ids),
 			)
 			transactions = {_integer(row[0], "liquidity ticker_id"): row[1] for row in cursor.fetchall()}
+			# Count exchange sessions between first/last usable closes, bounded by
+			# the previous session. Date IDs need not be contiguous calendar indices.
+			cursor.execute(
+				f"SELECT c.ticker_id, c.span_sessions-c.observed_count AS interior_missing_sessions, c.span_sessions FROM (SELECT h.ticker_id, h.observed_count, (SELECT COUNT(*) FROM {sessions_table} s WHERE s.transaction_date BETWEEN h.first_day AND h.last_day) AS span_sessions FROM ("
+				f"SELECT p.ticker_id, COUNT(*) AS observed_count, MIN(d.transaction_date) AS first_day, MAX(d.transaction_date) AS last_day "
+				f"FROM {prices_table} p JOIN {sessions_table} d ON d.id=p.date_id "
+				f"WHERE p.ticker_id IN ({_placeholders(query.ticker_ids)}) AND d.transaction_date>=%s AND d.transaction_date<=%s AND p.state_id IN (1,4) AND p.close>0 GROUP BY p.ticker_id) h) c",
+				(*query.ticker_ids, query.scope.boundary.history_start, session.session_date),
+			)
+			coverage = {int(row[0]): (int(row[1]), int(row[2])) for row in cursor.fetchall()}
+
 		result: list[LiquidityObservation] = []
 		for ticker_id in query.ticker_ids:
 			observation = by_key.get((session, ticker_id))
@@ -399,7 +410,7 @@ class SimplifiedEligibilityRepository(EligibilityRepository):
 				except ValueError:
 					continue
 				if count >= 0:
-					result.append(LiquidityObservation(ticker_id, count, observation.timing, observation.revision))
+					result.append(LiquidityObservation(ticker_id, count, observation.timing, observation.revision, *coverage[ticker_id]))
 		return tuple(result)
 
 

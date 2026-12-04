@@ -50,14 +50,14 @@ def eligibility_payload(eligibility: TickerEligibility, *, detailed: bool) -> di
 	result: dict[str, object] = {"ticker_id": eligibility.ticker_id, "state": eligibility.state.value, "detail": eligibility.detail}
 	observation = eligibility.observation
 	if detailed and observation is not None:
-		result.update({"transactions": observation.transactions, "observation_session": observation.timing.session.session_date.isoformat(), "observed_at": observation.timing.observed_at.isoformat(), "available_at": observation.timing.available_at.isoformat(), "revision": observation.revision})
+		result.update({"transactions": observation.transactions, "interior_missing_sessions": observation.interior_missing_sessions, "observed_span_sessions": observation.observed_span_sessions, "observation_session": observation.timing.session.session_date.isoformat(), "observed_at": observation.timing.observed_at.isoformat(), "available_at": observation.timing.available_at.isoformat(), "revision": observation.revision})
 	return result
 
 
 def execution_frame_payload(frame: ExecutionFrame) -> dict[str, object]:
 	return {"session": frame.session.session_date.isoformat(), "ticker_ids": list(frame.ticker_ids),
 		"quotes": [{"ticker_id": item.ticker_id, "price": str(item.price), "revision": item.revision} for item in frame.quotes],
-		"issues": [{"ticker_id": item.ticker_id, "state": item.state.value} for item in frame.issues]}
+		"issues": [{"ticker_id": item.ticker_id, "state": item.state.value} for item in frame.issues], "transaction_counts": [{"ticker_id": ticker, "transactions": count} for ticker, count in frame.transaction_counts]}
 
 
 def spy_comparison_payload(result: SimulationResult) -> dict[str, object]:
@@ -96,7 +96,7 @@ def simulation_payload(result: SimulationResult, *, schema: str = "stockguidance
 	dynamic = any(item.resolution_metadata for item in result.forecasts)
 	return {
 		"dynamic_universe":dynamic,
-		"schema": schema, "successful": result.successful, "complete": result.complete,
+		"schema": schema, "successful": result.successful, "complete": result.complete, "portfolio_complete": result.portfolio_complete,
 		"replay": {"saved_scores": detailed, "execution_quotes": detailed, "coverage": "full_model_universe" if detailed else "portfolio_results"} if schema == "stockguidance-simulation-2" else None,
 		"model_policy": result.score_policy.policy.value, "retrain_every_buy_decisions": result.score_policy.retrain_every_buy_decisions,
 		"cadence_basis": "scheduled_buy_decisions_from_allocation_anchor_including_skips",
@@ -116,8 +116,8 @@ def simulation_payload(result: SimulationResult, *, schema: str = "stockguidance
 		"training_runs": [{"decision_cutoff": timing.decision_cutoff.isoformat(), "entry_session": timing.entry_session.session_date.isoformat(), "result": training_payload(training)} for timing, training in result.training_runs],
 		"events": [event_payload(item) for item in result.events], "equity": [valuation_payload(item) for item in result.valuations],
 		"realized_trades": [{"allocation": item.allocation, **position_payload(item.position), "actual_exit_session": item.exit_session_date, "exit_price": str(item.exit_price), "net_proceeds": str(item.net_proceeds), "realized_pnl": str(item.realized_pnl), "net_return": str(item.net_return), "close_return": item.close_return, "actual_price_return": item.actual_price_return, "exited_on_time": item.exited_on_time} for item in result.trades],
-		"benchmarks": [{"entry_session": item.entry.timing.entry_session.session_date.isoformat(), "exit_session": item.entry.timing.exit_session.session_date.isoformat(), "universe_at_decision": list(item.entry.eligible_tickers) if detailed else [], "selected_at_decision": list(item.entry.selected_tickers), "close_returns": [{"ticker_id": ticker_id, "return": value} for ticker_id, value in item.returns] if detailed else [], "equal_weight_return": item.equal_weight_return, "selected_return": item.selected_return, "selected_percentiles": [{"ticker_id": ticker_id, "percentile": percentile} for ticker_id, percentile in item.selected_percentiles], "complete": item.complete} for item in result.benchmarks],
-		"benchmark_policy": "decision_eligible_universe_close_T_to_close_T_plus_1_strict_lower_percentiles_no_missing_outcome_redistribution",
+		"benchmarks": [{"entry_session": item.entry.timing.entry_session.session_date.isoformat(), "exit_session": item.entry.timing.exit_session.session_date.isoformat(), "universe_at_decision": list(item.entry.eligible_tickers) if detailed else [], "selected_at_decision": list(item.entry.selected_tickers), "close_returns": [{"ticker_id": ticker_id, "return": value} for ticker_id, value in item.returns] if detailed else [], "available_count": item.available_count, "excluded_count": item.excluded_count, "eligible_count": len(item.returns), "equal_weight_return": item.equal_weight_return, "selected_return": item.selected_return, "selected_percentiles": [{"ticker_id": ticker_id, "percentile": percentile} for ticker_id, percentile in item.selected_percentiles], "complete": item.complete} for item in result.benchmarks],
+		"benchmark_policy": "decision_eligible_available_trading_universe_close_T_to_close_T_plus_1_strict_lower_percentiles_selected_outcomes_required",
 		"spy_comparison": spy_comparison_payload(result),
 		"prediction_cache": "disabled",
 		"execution_audit_cutoff": result.execution_audit_cutoff.isoformat(), "execution_evidence": evidence,

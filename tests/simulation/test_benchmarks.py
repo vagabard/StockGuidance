@@ -16,16 +16,17 @@ def test_benchmarks_use_identical_close_horizon_and_decision_eligible_universe(s
 	assert benchmark.complete
 
 
-def test_missing_loser_in_benchmark_prevents_subset_mean_and_percentile(simulation):
+def test_missing_outcome_is_excluded_from_available_universe_average(simulation):
 	simulation.prices.missing.add((simulation.calendar.session(date(2024, 7, 8)), 3))
 	result = simulation.run(replace(simulation.request, end=date(2024, 7, 8)))
 	benchmark = result.benchmarks[0]
 	assert dict(benchmark.returns) == {17: 1.0, 3: None}
-	assert not benchmark.complete and benchmark.equal_weight_return is None
-	assert benchmark.selected_percentiles == ((17, None),)
+	assert benchmark.complete and benchmark.equal_weight_return == 1.0
+	assert benchmark.available_count == 1 and benchmark.excluded_count == 1
+	assert benchmark.selected_percentiles == ((17, 0.0),)
 	assert benchmark.selected_return == 1.0
 	assert result.valuations[-1].total_equity == 2000
-	assert not result.complete
+	assert result.complete
 
 
 def test_equal_weight_selected_return_does_not_drop_missing_selected_outcomes(simulation):
@@ -57,3 +58,37 @@ def test_execution_correction_changes_realized_results_without_reusing_predictio
 	assert first.forecasts[0].prediction == second.forecasts[0].prediction
 	assert first.benchmarks[0].selected_return == 1.0 and second.benchmarks[0].selected_return == 2.0
 	assert simulation_payload(first)["execution_revision"] != simulation_payload(second)["execution_revision"]
+
+
+def test_zero_transaction_ticker_is_excluded_even_with_a_close(simulation):
+	from stockguidance.simulation.benchmarks import evaluate_benchmark
+	result = simulation.run(replace(simulation.request, end=date(2024, 7, 8)))
+	entry = result.benchmarks[0].entry
+	exit_frame = result.execution_frames[1]
+	for entry_count, exit_count in ((0, 10), (10, 0), (None, 10), (10, None)):
+		start = replace(entry, entry_prices=replace(entry.entry_prices, transaction_counts=((17, 10), (3, entry_count))))
+		end = replace(exit_frame, transaction_counts=((17, 10), (3, exit_count)))
+		benchmark = evaluate_benchmark(start, end, simulation.request.target)
+		assert benchmark.complete and benchmark.equal_weight_return == 1.0
+		assert benchmark.available_count == 1 and benchmark.excluded_count == 1
+		assert dict(benchmark.returns)[3] is None
+
+
+def test_benchmark_without_any_available_outcomes_remains_unavailable(simulation):
+	from stockguidance.simulation.benchmarks import evaluate_benchmark
+	result = simulation.run(replace(simulation.request, end=date(2024, 7, 8)))
+	end = replace(result.execution_frames[1], transaction_counts=((17, 0), (3, 0)))
+	benchmark = evaluate_benchmark(result.benchmarks[0].entry, end, simulation.request.target)
+	assert not benchmark.complete and benchmark.equal_weight_return is None
+	assert benchmark.available_count == 0 and benchmark.excluded_count == 2
+	assert benchmark.selected_percentiles == ((17, None),)
+
+
+def test_activity_evidence_survives_report_replay(simulation):
+	from stockguidance.reporting.simulation import execution_frame_payload
+	from stockguidance.simulation.replay import SavedExecutionPrices
+	result = simulation.run()
+	frame = replace(result.execution_frames[0], transaction_counts=((17, 10), (3, 0)))
+	report = {"execution_evidence": [execution_frame_payload(frame)], "execution_audit_cutoff": result.execution_audit_cutoff.isoformat()}
+	saved = SavedExecutionPrices.from_report(report, frame.source, simulation.calendar, frame.ticker_ids)
+	assert saved.frames[0].transaction_counts == frame.transaction_counts

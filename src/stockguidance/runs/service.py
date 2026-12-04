@@ -289,7 +289,7 @@ class RunDirectoryService:
 		paths.update(candidate for candidate in self.runs_root.iterdir() if candidate.is_dir())
 		return self._summaries(paths, include_invalid=include_invalid)
 
-	def _summaries(self, paths: set[Path], *, include_invalid: bool) -> tuple[RunSummary, ...]:
+	def _summaries(self, paths: set[Path], *, include_invalid: bool, summary_only: bool = False) -> tuple[RunSummary, ...]:
 		items: list[RunSummary] = []
 		for path in sorted(paths):
 			run_id = path.relative_to(self.runs_root).as_posix()
@@ -299,7 +299,7 @@ class RunDirectoryService:
 					items.append(RunSummary(run_id, path, False, error="Run directory has no manifest"))
 				continue
 			try:
-				manifest = self._listing_manifest(run_id)
+				manifest = self._read(run_id, set(), summary_only=True) if summary_only else self._listing_manifest(run_id)
 			except ValueError as error:
 				if include_invalid:
 					items.append(RunSummary(run_id, path, False, error="Invalid or incomplete run manifest"))
@@ -310,10 +310,10 @@ class RunDirectoryService:
 	def _listing_manifest(self, run_id: str) -> RunManifest:
 		return self.read(run_id)
 
-	def children(self, parent_run_id: str, *, include_invalid: bool = False) -> tuple[RunSummary, ...]:
+	def children(self, parent_run_id: str, *, include_invalid: bool = False, summary_only: bool = False) -> tuple[RunSummary, ...]:
 		parent = self._run_directory(parent_run_id)
 		paths = {path for path in parent.iterdir() if path.is_dir() and path.name not in ("artifacts", "reports", "checkpoints")}
-		return self._summaries(paths, include_invalid=include_invalid)
+		return self._summaries(paths, include_invalid=include_invalid, summary_only=summary_only)
 
 	def start(self, run_id: str) -> RunManifest:
 		return self._transition(run_id, RunStatus.RUNNING)

@@ -13,7 +13,7 @@ def group_rows(document: ReportDocument) -> list[dict[str, object]]:
 		metrics = mapping(child["metrics"])
 		resolved = mapping(child.get("resolved_configuration") or {})
 		row = {key: child.get(key) for key in ("run_id", "operation", "status", "report_state")}
-		row.update({key: parameters.get(key) for key in ("training_range", "hidden_layers", "date_trial", "seed_trial", "sampled_end", "training_start", "training_end", "epochs", "checkpoint_index") if key in parameters})
+		row.update({key: parameters.get(key) for key in ("training_range", "hidden_layers", "date_trial", "seed_trial", "sampled_end", "training_start", "training_end", "epochs", "checkpoint_index", "ensemble_method", "ensemble_size") if key in parameters})
 		row.update({key: resolved[key] for key in ("start_date", "end_date", "training_seed") if key in resolved})
 		row.update({key: metrics[key] for key in ("completed_returns", "positive_returns", "initial_capital", "final_equity") if key in metrics})
 		for key in ("total_return", "mean_return", "median_return", "minimum_return", "maximum_return"):

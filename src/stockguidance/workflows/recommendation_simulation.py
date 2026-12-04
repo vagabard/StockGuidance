@@ -66,7 +66,7 @@ def simulate_recommendations(configuration: SimulationConfiguration, options: Si
 	evaluation = tuple(d for d in decisions if d.entry_session.session_date>=configuration.start)
 	labels = tuple(d for d in decisions if d.exit_session.session_date<=end)
 	history = load_prepared_history(source,connect,calendar,decisions,features,target,label_decisions=labels,
-		extra_sessions=sessions,selection=setup.selection,transaction_sessions=tuple(d.previous_session for d in evaluation),table_names=names,options=configuration.data_loading)
+		extra_sessions=sessions,selection=setup.selection,transaction_sessions=tuple(sorted({d.previous_session for d in evaluation} | {d.entry_session for d in evaluation}, key=lambda s:s.sequence)),table_names=names,options=configuration.data_loading)
 	boundary = HistoryBoundary(source.identity,calendar.calendar_id,history.sessions[0].session_date,HistoryProvenance.EXPLICIT_BOUNDARY,"Current prepared history",configuration.audit_cutoff)
 	request = SimulationRequest(source.identity,history.features,target,AllocationSpec(configuration.allocation_policy,calendar.session(configuration.anchor_date)),configuration.start,end,configuration.initial_capital,configuration.decision_lead,configuration.eligibility,configuration.top_k,configuration.execution,AvailabilityPolicy.CURRENT_PREPARED)
 	signals = HistoricalSignals(boundary,calendar,configuration.publication,history,PreparedLiquidity(history),AvailabilityPolicy.CURRENT_PREPARED)

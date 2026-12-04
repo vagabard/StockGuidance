@@ -114,3 +114,36 @@ def test_execution_failure_preserves_the_last_ledger_and_stops_without_dropping_
 	assert result.final.allocations[0].positions[0].quantity == 10
 	assert len(result.valuations) == 1 and not result.trades
 	assert "secret" not in repr(result.events)
+
+
+def test_missing_entry_uses_next_eligible_recommendation_with_original_budget(simulation):
+	session = simulation.calendar.session(date(2024, 7, 5))
+	simulation.prices.missing.add((session, 17))
+	result = simulation.run(replace(simulation.request, top_k=1, end=session.session_date))
+	assert result.successful and result.portfolio_complete
+	assert result.forecasts[0].prediction.ranking[0].ticker_id == 17
+	allocation = result.final.allocations[0]
+	assert allocation.available_cash == 0
+	assert len(allocation.positions) == 1
+	assert allocation.positions[0].ticker_id == 3
+	assert allocation.positions[0].cost_basis == 1000
+	assert not any(event.kind is EventKind.UNFILLED_BUY for event in result.events)
+	assert any(event.kind is EventKind.ORDER and "next eligible" in event.detail and event.ticker_id == 3 for event in result.events)
+
+
+def test_missing_entry_does_not_use_ineligible_reserve(simulation, monkeypatch):
+	from stockguidance.recommendations.eligibility import EligibilityState
+	session = simulation.calendar.session(date(2024, 7, 5))
+	simulation.prices.missing.add((session, 17))
+	source = FixedModelScores(simulation.reference, simulation.signals)
+	original = source.forecast
+	def forecast(*args):
+		result = original(*args)
+		eligibility = tuple(replace(item, state=EligibilityState.INELIGIBLE) if item.ticker_id == 3 else item for item in result.prediction.eligibility)
+		return replace(result, prediction=replace(result.prediction, eligibility=eligibility))
+	monkeypatch.setattr(source, "forecast", forecast)
+	result = simulation.run(replace(simulation.request, top_k=1, end=session.session_date), source=source)
+	assert result.successful
+	assert not result.final.allocations[0].positions
+	assert result.final.allocations[0].available_cash == 1000
+	assert any(event.kind is EventKind.UNFILLED_BUY for event in result.events)

@@ -151,7 +151,7 @@ class PreparedHistory:
 		sessions = self.sessions[end-self.features.lookback_sessions:end]
 		quality = QualityFlag(int(np.bitwise_or.reduce(self.quality[end-self.features.lookback_sessions:end].reshape(-1), initial=0)))
 		try:
-			features = FeatureValues(self.features, sessions, tuple(self.feature_array(timing)), quality=quality)
+			features = FeatureValues.from_array(self.features, sessions, self.feature_array(timing), quality=quality)
 		except PreparedFeaturesUnavailable:
 			features = FeatureValues(self.features, sessions, None, quality=quality)
 		values: tuple[float | None, ...] = (None,) * len(self.features.ticker_ids)
@@ -182,12 +182,31 @@ class PreparedHistory:
 					observations.append(CloseObservation(ticker, value, ObservationTiming(session, session.closes_at, session.closes_at), self.revision, QualityFlag(int(self.quality[position, index[ticker]]))))
 		return CloseData(query, tuple(observations), tuple(issues))
 
+	@cached_property
+	def _close_coverage(self) -> Any:
+		"""Prefix counts shared by every checkpoint; future rows never enter a decision."""
+		import numpy as np
+		valid = np.isfinite(self.fields["close"]) & (self.fields["close"] > 0)
+		return valid.argmax(axis=0), np.cumsum(valid, axis=0, dtype=np.int32)
+
 	def liquidity(self, query: Any) -> Any:
 		import math
 		from stockguidance.recommendations.eligibility import LiquidityObservation
 		index: dict[int, int] = self._ticker_index
 		session = query.scope.sessions[0]
-		return tuple(LiquidityObservation(t, int(self.fields["transactions"][self.position(session), index[t]]), ObservationTiming(session, session.closes_at, session.closes_at), self.revision) for t in query.ticker_ids if math.isfinite(float(self.fields["transactions"][self.position(session), index[t]])))
+		position = self.position(session)
+		first, counts = self._close_coverage
+		result = []
+		for ticker in query.ticker_ids:
+			j = index[ticker]
+			close = float(self.fields["close"][position, j])
+			transactions = float(self.fields["transactions"][position, j])
+			if not math.isfinite(close) or close <= 0 or not math.isfinite(transactions) or transactions < 0:
+				continue
+			span = position - int(first[j]) + 1
+			missing = span - int(counts[position, j])
+			result.append(LiquidityObservation(ticker, int(transactions), ObservationTiming(session, session.closes_at, session.closes_at), self.revision, missing, span))
+		return tuple(result)
 
 	def dataset(self, decisions: tuple[DecisionTiming, ...], cutoff: datetime) -> ArrayTrainingDataset:
 		return ArrayTrainingDataset(self, decisions, cutoff)

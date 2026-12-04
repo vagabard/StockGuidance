@@ -18,6 +18,7 @@ from stockguidance.simulation.prices import ExecutionPriceSource
 from stockguidance.simulation.result import SimulationResult
 from stockguidance.simulation.score_source import DecisionUnavailable, ScoreSource
 from stockguidance.simulation.market_benchmarks import SpyPrices, compare_spy
+from stockguidance.recommendations.ranking import rank_scores
 
 
 def simulate(request: SimulationRequest, boundary: HistoryBoundary, calendar: SessionCalendar, scores: ScoreSource, prices: ExecutionPriceSource, *, spy_prices: SpyPrices | None = None) -> SimulationResult:
@@ -50,6 +51,7 @@ def simulate(request: SimulationRequest, boundary: HistoryBoundary, calendar: Se
 		state = replace(state, as_of=timing.decision_cutoff)
 		plan: OrderPlan | None = None
 		forecast = None
+		fallback_tickers: tuple[int, ...] = ()
 		if scheduled_allocation(request.allocation, session) is not None:
 			events.append(SimulationEvent(EventKind.DECISION, timing.decision_cutoff, session, "Anchored scheduled buy decision", portfolio=state))
 			try:
@@ -63,6 +65,9 @@ def simulate(request: SimulationRequest, boundary: HistoryBoundary, calendar: Se
 				if forecast.training is not None:
 					events.append(SimulationEvent(EventKind.TRAINING, timing.decision_cutoff, session, "Chronological fit uses only outcomes mature by this decision cutoff"))
 				plan = plan_orders(state, request.allocation, timing, forecast.prediction.ranking, request.execution)
+				# Freeze reserve order using decision-time scores and eligibility.
+				primary = {order.ticker_id for order in plan.orders}
+				fallback_tickers = tuple(item.ticker_id for item in rank_scores(forecast.prediction.scores, forecast.prediction.eligibility, len(forecast.prediction.scores), allow_unavailable=True) if item.ticker_id not in primary)
 				plans.append(plan)
 				for order in plan.orders:
 					events.append(SimulationEvent(EventKind.ORDER, timing.decision_cutoff, session, "Fixed maximum debit includes fee; quantity is determined only at the closing fill", order.allocation, order.ticker_id, order.maximum_debit))
@@ -89,7 +94,7 @@ def simulate(request: SimulationRequest, boundary: HistoryBoundary, calendar: Se
 		events.extend(sale_events)
 		trades.extend(realized)
 		if plan is not None:
-			state, buy_events = fill_orders(state, plan, frame)
+			state, buy_events = fill_orders(state, plan, frame, fallback_tickers=fallback_tickers)
 			events.extend(buy_events)
 		last_quotes.update((item.ticker_id, item) for item in frame.quotes)
 		benchmarks.extend(evaluate_benchmark(item, frame, request.target) for item in pending)

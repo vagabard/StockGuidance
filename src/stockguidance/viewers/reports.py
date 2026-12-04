@@ -8,6 +8,10 @@ from decimal import Decimal
 import json
 from statistics import mean, stdev
 
+# Streamlit executes this file directly, including in uninstalled source checkouts.
+if not __package__:
+	sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from stockguidance.runs.contracts import RunManifest, ReportState
 
 from stockguidance.reporting.documents import ReportKind, load_report
@@ -100,19 +104,25 @@ def _parameter_group(service: RunDirectoryService, manifest: RunManifest) -> tup
 	return manifest.run_id, parameters
 
 
-def _epoch_rows(service: RunDirectoryService, run_id: str) -> list[dict[str, object]]:
+def _epoch_rows(service: RunDirectoryService, run_id: str, include_partial: bool = False) -> list[dict[str, object]]:
 	"""Use persisted metrics without opening checkpoint reports or deriving curves."""
 	manifest = service.read(run_id)
 	configuration = manifest.original_configuration
-	if "checkpoint_index" in configuration:
+	if "checkpoint_index" in configuration or ("ensemble_method" in configuration and "epochs" in configuration):
 		metrics = manifest.results.get("metrics")
-		if not isinstance(metrics, dict) or metrics.get("complete") is not True or metrics.get("final_equity") is None:
+		if not isinstance(metrics, dict) or metrics.get("final_equity") is None:
 			return []
-		if manifest.status is not RunStatus.COMPLETED or manifest.report_state is ReportState.INCOMPLETE:
+		portfolio_complete = metrics.get("portfolio_complete", metrics.get("complete")) is True
+		if not portfolio_complete and not (include_partial and metrics.get("successful") is True):
+			return []
+		if manifest.status is not RunStatus.COMPLETED:
 			return []
 		group, parameters = _parameter_group(service, manifest)
+		if "ensemble_method" in configuration:
+			parameters = dict(parameters, ensemble_method=configuration["ensemble_method"])
+			group += "/" + str(configuration["ensemble_method"])
 		row: dict[str, object] = {"Parameter group": group, "Parameters": parameters, "Epoch": int(str(configuration["epochs"])),
-			"Training run": manifest.parent_run_id or run_id,
+			"Training run": manifest.parent_run_id or run_id, "Portfolio complete": portfolio_complete,
 			"Final value ($)": float(str(metrics["final_equity"]))}
 		resolution = manifest.resolution
 		resolved = manifest.resolved_configuration or {}
@@ -123,7 +133,7 @@ def _epoch_rows(service: RunDirectoryService, run_id: str) -> list[dict[str, obj
 		if metrics.get("spy_complete") is True and metrics.get("spy_buy_and_hold_return") is not None:
 			row["S&P 500 buy-and-hold ($)"] = float(Decimal(str(metrics["initial_capital"])) * (1 + Decimal(str(metrics["spy_buy_and_hold_return"]))))
 		return [row]
-	return [row for child in service.children(run_id) if child.valid for row in _epoch_rows(service, child.run_id)]
+	return [row for child in service.children(run_id) if child.valid for row in _epoch_rows(service, child.run_id, include_partial)]
 
 
 def _epoch_summary(rows: list[dict[str, Any]], show_spy: bool) -> list[dict[str, Any]]:
@@ -135,10 +145,10 @@ def _epoch_summary(rows: list[dict[str, Any]], show_spy: bool) -> list[dict[str,
 	for group, parameters in groups.items():
 		parts = []
 		for key in label_keys:
-			value = parameters.get(key, "unspecified")
+			value = parameters.get(key, "Individual networks" if key == "ensemble_method" else "unspecified")
 			if isinstance(value, (list, tuple)):
 				value = " × ".join(str(item) for item in value)
-			name = {"training_range": "Training", "hidden_layers": "Layers"}.get(key, key.replace("_", " ").capitalize())
+			name = {"training_range": "Training", "hidden_layers": "Layers", "ensemble_method": "Decision method"}.get(key, key.replace("_", " ").capitalize())
 			parts.append(f"{name}: {value}")
 		labels[group] = " · ".join(parts) or "Portfolio"
 	buckets: dict[tuple[str, int], list[float]] = {}
@@ -162,12 +172,18 @@ def _epoch_summary(rows: list[dict[str, Any]], show_spy: bool) -> list[dict[str,
 
 
 def _show_epoch_chart(st: Any, service: RunDirectoryService, run_id: str) -> None:
+	include_partial = st.checkbox("Include portfolios with missing data", value=True, key=f"epoch-partial-{run_id}")
 	with _gui_phase("checkpoint collection", run_id=run_id) as timing:
-		rows = sorted(_epoch_rows(service, run_id), key=lambda row: int(str(row["Epoch"])))
+		rows = sorted(_epoch_rows(service, run_id, include_partial), key=lambda row: int(str(row["Epoch"])))
 		timing["checkpoints"] = len(rows)
 	if not rows:
 		return
 	st.subheader("Final simulation value by training epoch")
+	if service is not None and service.read(run_id).status is RunStatus.FAILED:
+		st.info("Some child runs failed. This chart uses the available saved portfolio results.")
+	partial_count = sum(row.get("Portfolio complete") is False for row in rows)
+	if partial_count:
+		st.info(f"Includes {partial_count} portfolios with skipped decisions, unfilled trades or stale marks. Their saved final values include those gaps.")
 	show_spy = st.checkbox("Relative to S&P 500", value=False, key=f"epoch-spy-{run_id}")
 	with _gui_phase("epoch aggregation", relative_to_spy=show_spy) as timing:
 		points = _epoch_summary(rows, show_spy)

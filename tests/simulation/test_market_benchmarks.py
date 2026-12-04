@@ -76,7 +76,8 @@ def test_missing_spy_close_is_unavailable_without_changing_strategy_status(simul
 
 
 def test_incomplete_strategy_has_no_claimed_excess_return(simulation):
-	simulation.prices.missing.add((simulation.calendar.session(simulation.request.start),17))
+	for ticker in simulation.request.features.ticker_ids:
+		simulation.prices.missing.add((simulation.calendar.session(simulation.request.start), ticker))
 	result = run(simulation)
 	assert not result.complete
 	spy = simulation_payload(result)["spy_comparison"]

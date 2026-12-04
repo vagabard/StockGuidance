@@ -718,3 +718,78 @@ def test_history_cache_is_scoped_and_matches_full_preparation_request(prepared_s
 	db.statements.clear()
 	assert load(prepared_store, extra_sessions=prepared_store[3]) is not changed
 	assert db.statements
+
+
+def test_purchase_coverage_is_decision_bounded_and_requires_current_close(prepared_store):
+	from types import SimpleNamespace
+	from stockguidance.recommendations.eligibility import assess_eligibility, EligibilityPolicy, EligibilityState
+	from stockguidance.recommendations.ranking import rank_scores
+	from stockguidance.recommendations.result import RankedTicker
+	from stockguidance.market_data.availability import AvailabilityPolicy
+	from stockguidance.market_data.publication import DailyPublicationPolicy
+	history = load(prepared_store)
+	fields = {key: value.copy() for key, value in history.fields.items()}
+	fields["transactions"] = np.full_like(fields["close"], 100)
+	# 17 starts late; 3 has an interior hole; 29 disappears, with stale
+	# transaction counts deliberately retained to test the close requirement.
+	fields["close"][0, 0] = np.nan
+	fields["close"][2, 1] = np.nan
+	fields["close"][3:, 2] = np.nan
+	history = replace(history, fields=fields)
+	def observations(position):
+		return history.liquidity(SimpleNamespace(ticker_ids=history.features.ticker_ids, scope=SimpleNamespace(sessions=(history.sessions[position],))))
+	early = {item.ticker_id: item for item in observations(1)}
+	assert early[3].interior_missing_sessions == 0  # future hole cannot exclude it
+	assert early[17].observed_span_sessions == 1  # leading absence is allowed
+	later = observations(3)
+	by_id = {item.ticker_id: item for item in later}
+	assert by_id[3].interior_missing_sessions == 1
+	assert by_id[3].observed_span_sessions == 4
+	assert by_id[17].interior_missing_sessions == 0
+	assert 29 not in by_id
+	entry = history.sessions[4]
+	timing = DecisionTiming(history.sessions[3], entry, history.sessions[5], entry.closes_at-timedelta(minutes=30))
+	eligibility = assess_eligibility(history.features.ticker_ids, EligibilityPolicy(0), timing, later, AvailabilityPolicy.CURRENT_PREPARED, DailyPublicationPolicy(timedelta(0), "fixture"))
+	assert [item.state for item in eligibility] == [EligibilityState.ELIGIBLE, EligibilityState.INELIGIBLE, EligibilityState.UNAVAILABLE]
+	scores = tuple(RankedTicker(t, float(score)) for t,score in zip(history.features.ticker_ids, (1,100,1000)))
+	assert [item.ticker_id for item in rank_scores(scores, eligibility, 3, allow_unavailable=True)] == [17]
+
+
+def test_sql_purchase_coverage_counts_only_past_interior_sessions(prepared_store, monkeypatch):
+	# This fixture tests coverage SQL; raw-version validation is tested separately.
+	monkeypatch.setattr("stockguidance.database.validation_gate.require_raw_pass", lambda *args: None)
+	from stockguidance.workflows.simplified_readiness import SimplifiedCloseRepository, SimplifiedEligibilityRepository
+	from stockguidance.database.repositories.closes import CloseQuery
+	from stockguidance.database.repositories.sessions import SessionQuery
+	from stockguidance.market_data.history import HistoryBoundary, HistoryProvenance
+	source, db, calendar, sessions, decisions, features = prepared_store
+	# Leading/trailing absence is permitted; a later observation reveals an interior gap.
+	db.sql("DELETE FROM raw_stock_data WHERE ticker_id=17 AND date_id=?", (sessions[0].sequence,))
+	db.sql("DELETE FROM raw_stock_data WHERE ticker_id=3 AND date_id=?", (sessions[3].sequence,))
+	db.sql("DELETE FROM raw_stock_data WHERE ticker_id=29 AND date_id>=?", (sessions[4].sequence,))
+	repository = SimplifiedEligibilityRepository(SimplifiedCloseRepository(source, db))
+	def read(position):
+		cutoff = sessions[position+1].opens_at
+		boundary = HistoryBoundary(source.identity, calendar.calendar_id, sessions[0].session_date, HistoryProvenance.EXPLICIT_BOUNDARY, "fixture", cutoff)
+		query = CloseQuery(SessionQuery(boundary, (sessions[position],), cutoff), features.ticker_ids)
+		return {item.ticker_id: item for item in repository.read(query)}
+	assert read(2)[3].interior_missing_sessions == 0
+	later = read(4)
+	assert later[3].interior_missing_sessions == 1
+	assert later[3].observed_span_sessions == 5
+	assert later[17].interior_missing_sessions == 0
+	assert later[17].observed_span_sessions == 4
+	assert 29 not in later
+
+
+def test_prepared_execution_preserves_zero_transaction_evidence(prepared_store):
+	from stockguidance.simulation.prices import RepositoryExecutionPrices
+	from stockguidance.market_data.history import HistoryBoundary, HistoryProvenance
+	source, db, calendar, sessions, decisions, features = prepared_store
+	db.sql("UPDATE raw_stock_data SET transactions=0 WHERE ticker_id=3 AND date_id=?", (sessions[4].sequence,))
+	history = load(prepared_store, transaction_sessions=tuple(sessions[1:7]))
+	cutoff = sessions[-1].closes_at
+	boundary = HistoryBoundary(source.identity, calendar.calendar_id, history.sessions[0].session_date, HistoryProvenance.EXPLICIT_BOUNDARY, "fixture", cutoff)
+	frame = RepositoryExecutionPrices(boundary, history, cutoff).read(sessions[4], features.ticker_ids)
+	assert dict(frame.transaction_counts) == {17: 37, 3: 0, 29: 49}
+	assert {quote.ticker_id for quote in frame.quotes} == {17, 3, 29}

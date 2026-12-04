@@ -53,18 +53,33 @@ def sell_positions(state: PortfolioState, frame: ExecutionFrame, calendar: Sessi
 	return state, tuple(events), tuple(trades)
 
 
-def fill_orders(state: PortfolioState, plan: OrderPlan, frame: ExecutionFrame) -> tuple[PortfolioState, tuple[SimulationEvent, ...]]:
+def fill_orders(state: PortfolioState, plan: OrderPlan, frame: ExecutionFrame, *, fallback_tickers: tuple[int, ...] = ()) -> tuple[PortfolioState, tuple[SimulationEvent, ...]]:
 	if frame.session != plan.timing.entry_session or state.allocation != plan.portfolio.allocation or state.as_of > frame.session.closes_at:
 		raise ValueError("Order plan, execution session and ledger differ")
 	quotes = {item.ticker_id: item for item in frame.quotes}
 	events = []
 	state = replace(state, as_of=frame.session.closes_at)
+	reserved = {order.ticker_id for order in plan.orders} | {position.ticker_id for allocation in state.allocations for position in allocation.positions}
+	reserves = iter(ticker for ticker in fallback_tickers if ticker not in reserved)
 	for order in plan.orders:
 		allocation_index = next(index for index, item in enumerate(state.allocations) if item.name == order.allocation)
 		allocation = state.allocations[allocation_index]
 		if order.maximum_debit > allocation.available_cash or any(item.ticker_id == order.ticker_id for item in allocation.positions):
 			raise ValueError("Order cannot consume unavailable/resting cash or duplicate a position")
 		quote = quotes.get(order.ticker_id)
+		if quote is None:
+			for ticker_id in reserves:
+				candidate = quotes.get(ticker_id)
+				if ticker_id in reserved or candidate is None:
+					continue
+				quantity, _ = plan.execution.size(order.maximum_debit, candidate.price)
+				if quantity == 0:
+					continue
+				events.append(SimulationEvent(EventKind.ORDER, frame.session.closes_at, frame.session, f"Entry quote unavailable for ticker {order.ticker_id}; using next eligible decision-time recommendation", order.allocation, ticker_id, order.maximum_debit))
+				order = replace(order, ticker_id=ticker_id)
+				reserved.add(ticker_id)
+				quote = candidate
+				break
 		quantity, debit = (Decimal(0), Decimal(0)) if quote is None else plan.execution.size(order.maximum_debit, quote.price)
 		if quote is None or quantity == 0:
 			events.append(SimulationEvent(EventKind.UNFILLED_BUY, frame.session.closes_at, frame.session, "Entry close unavailable or budget too small; reserved capital remains cash without redistribution", allocation.name, order.ticker_id, order.maximum_debit, portfolio=state))

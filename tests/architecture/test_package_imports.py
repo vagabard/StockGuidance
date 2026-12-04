@@ -3,6 +3,21 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
+
+@pytest.mark.parametrize("viewer", ["reports", "artifacts"])
+def test_viewer_file_imports_without_an_installed_package(viewer, tmp_path):
+	path = Path(__file__).resolve().parents[2] / "src" / "stockguidance" / "viewers" / f"{viewer}.py"
+	# Isolate from editable installs, site packages, PYTHONPATH, and the working directory.
+	completed = subprocess.run(
+		[sys.executable, "-I", "-S", "-c", "import runpy, sys; runpy.run_path(sys.argv[1])", str(path)],
+		cwd=tmp_path, text=True, capture_output=True, timeout=30,
+	)
+	assert completed.returncode == 0, completed.stderr
+	assert completed.stdout == ""
+	assert completed.stderr == ""
+
 
 def test_all_package_imports_are_safe_in_an_empty_working_directory(tmp_path: Path) -> None:
 	source_root = Path(__file__).resolve().parents[2] / "src"

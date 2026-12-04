@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections.abc import Iterable
 from enum import StrEnum
 import math
-from typing import cast
+from typing import cast, TYPE_CHECKING
+
+if TYPE_CHECKING:
+	import numpy as np
+	from numpy.typing import NDArray
 
 from stockguidance.calendar.decisions import DecisionTiming
 from stockguidance.calendar.sessions import TradingSession
@@ -18,6 +23,31 @@ from stockguidance.market_data.publication import DailyPublicationPolicy
 from stockguidance.market_data.quality import QualityFlag, Qualified, combine_quality
 
 
+class _FiniteFeatureTuple(tuple[float, ...]):
+	"""Immutable numerical evidence, checked once before conversion to Python floats."""
+
+	def __new__(cls, values: NDArray[np.float64] | Iterable[float]) -> _FiniteFeatureTuple:
+		import numpy as np
+		if not isinstance(values, np.ndarray):
+			# dataclasses.asdict reconstructs tuple subclasses from generators.
+			items = tuple(values)
+			if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) for value in items):
+				raise ValueError("Invalid numerical feature layout")
+			return super().__new__(cls, items)
+		if values.dtype != np.float64 or values.ndim != 1:
+			raise ValueError("Feature arrays must be one-dimensional float64 arrays")
+		# Own the snapshot so subsequent changes to the caller's array cannot
+		# invalidate the check or change this immutable tuple.
+		snapshot = values.copy()
+		if not np.isfinite(snapshot).all():
+			raise ValueError("Invalid numerical feature layout")
+		return super().__new__(cls, snapshot.tolist())
+
+	def __reduce__(self) -> tuple[object, tuple[tuple[float, ...]]]:
+		# Serialization retains the public tuple representation, not the marker.
+		return tuple, (tuple(self),)
+
+
 @dataclass(frozen=True)
 class FeatureValues:
 	specification: FeatureSpecification
@@ -28,13 +58,18 @@ class FeatureValues:
 	gap_length: int = 0
 	provenance: tuple[str, ...] = ()
 
+	@classmethod
+	def from_array(cls, specification: FeatureSpecification, sessions: tuple[TradingSession, ...], values: NDArray[np.float64], *, quality: QualityFlag = QualityFlag.CLEAN) -> FeatureValues:
+		"""Validate prepared arrays in NumPy, retaining the immutable tuple API."""
+		return cls(specification, sessions, _FiniteFeatureTuple(values), quality=quality)
+
 	def __post_init__(self) -> None:
 		if not isinstance(self.specification, (FeatureSpec, FeatureSpecV2)) or not isinstance(self.sessions, tuple) or not isinstance(self.issues, tuple):
 			raise ValueError("Invalid feature window contracts")
 		if any(not isinstance(session, TradingSession) for session in self.sessions) or any(not isinstance(issue, (CloseIssue, FeatureIssue)) for issue in self.issues):
 			raise ValueError("Invalid feature window sessions or issues")
 		if self.values is not None:
-			if self.issues or not isinstance(self.values, tuple) or len(self.values) != self.specification.input_size or len(self.sessions) != self.specification.lookback_sessions or any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) for value in self.values):
+			if self.issues or not isinstance(self.values, tuple) or len(self.values) != self.specification.input_size or len(self.sessions) != self.specification.lookback_sessions or (type(self.values) is not _FiniteFeatureTuple and any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) for value in self.values)):
 				raise ValueError("Invalid numerical feature layout")
 			if any(right.sequence != left.sequence + 1 or right.calendar_id != left.calendar_id for left, right in zip(self.sessions, self.sessions[1:])):
 				raise ValueError("Feature sessions must be exactly adjacent")

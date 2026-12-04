@@ -162,7 +162,7 @@ def resolve_setup(setup: RecommendationSetup, options: RecommendationOptions, *,
 		training_entries = tuple(d for d in entries if d.entry_session.session_date < first_simulation.session_date)
 		evaluation_entries = tuple(DecisionTiming(calendar.shift(s,-1),s,calendar.shift(s,1),s.closes_at-lead) for s in extra_sessions)
 		entries = (*training_entries,*evaluation_entries)
-		transaction_sessions = tuple(d.previous_session for d in evaluation_entries)
+		transaction_sessions = tuple(sorted({d.previous_session for d in evaluation_entries} | set(extra_sessions), key=lambda s:s.sequence))
 	history = load_prepared_history(source,connect,calendar,entries,features,target,label_decisions=label_entries,
 		selection=setup.selection,transaction_sessions=transaction_sessions,extra_sessions=extra_sessions,table_names=names,options=HistoryLoadOptions.decode(base.get("data_loading")))
 	if simulation_horizon is not None:

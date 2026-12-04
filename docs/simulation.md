@@ -625,6 +625,74 @@ and selects the lowest totals. Ties receive average ranks; final ties use ticker
 ID. Reports store negative rank sums to fit the existing highest-score convention.
 Ranks ignore score scale but also discard confidence gaps. Both methods are
 reported alongside individual members, including at each epoch checkpoint.
-Ensembles require complete, matching decision and execution evidence from all
-members. No extra model training is required. `--seedtrials` has been removed;
+Ensembles use available members at each decision and the ticker scores common
+to those members. Unavailable members and excluded tickers are recorded. No extra model training is required. `--seedtrials` has been removed;
 use `--ensemble-size` (default 1).
+
+
+Epoch charts use `portfolio_complete`: the simulation
+reached its end with current marks and no skipped decisions or unfilled trades.
+Missing outcomes in the optional eligible-universe benchmark still make the full
+report incomplete, but do not suppress an otherwise complete portfolio. Ensemble
+methods appear as separate epoch chart series. A failed parent can contain usable
+completed member portfolios; its failure remains visible when ensemble results
+are unavailable.
+
+
+Ensemble aggregation uses network predictions independently of the member
+portfolio's fills and holdings. An unfilled order or a retained position in a
+member portfolio does not prevent its predictions from contributing. Missing
+predictions reduce the contributing member count; when none are usable, only that
+decision is skipped. Conflicting observed data or incompatible model inputs still
+prevent aggregation;
+each ensemble's own trading gaps are recorded on its simulation result.
+
+
+Partial ensemble coverage is recorded in each decision's `resolution` and in
+`data_preparation.ensemble_coverage`. It includes expected/available members,
+contributing member counts, excluded ticker IDs, and skipped sessions. Networks
+with no forecast for a decision do not vote. Tickers without scores in every
+contributing network are excluded rather than receiving a zero score. Raw-score
+sums and rank sums therefore compare the same member count for every ticker in
+that decision. Missing liquidity excludes a ticker. Available execution quotes
+are pooled at the same audit cutoff; prices missing from every member remain
+explicit issues. A missing entire execution frame records missing prices for
+that session. Other dates continue, and unfilled trades and stale marks remain
+visible on the ensemble portfolio's own result.
+
+
+Epoch charts include successfully simulated portfolios with missing data by
+default and display their partial-result count. Uncheck **Include portfolios with
+missing data** to restrict the graph to fully executed portfolios. Failed runs
+without usable results remain excluded; gaps and stale marks are not relabeled
+as complete.
+
+
+When a selected purchase has no entry quote, execution tries the remaining
+eligible recommendations in descending decision-time score order. Reserve
+candidates are frozen before execution; eligibility excludes missing recent
+prices and known interior history gaps. Each replacement uses the original
+order budget, avoids duplicates and preserves the other selected orders. If
+no eligible reserve can fill, that budget remains cash and an unfilled-buy
+event is recorded. Replacement orders and actual fills are recorded separately
+from the original recommendations.
+
+This is a conditional execution assumption: entry-close availability determines
+whether to use a reserve, while scores and eligibility remain fixed at the
+original decision. It does not imply that a live replacement order submitted
+after a closing rejection could receive that same closing price. The universe
+benchmark continues to describe original recommendations, not substituted fills.
+
+
+The universe benchmark averages available close-to-close returns over the
+original decision-eligible universe. A ticker contributes only when both
+session prices are usable and, when transaction evidence is present, both
+sessions have positive transaction counts. Missing/nontrading outcomes are
+excluded, not assigned zero returns. Reports show `eligible_count`,
+`available_count` and `excluded_count`; percentiles use this same available
+pool. A nonempty pool is a complete benchmark even when some tickers are
+excluded. An empty pool remains unavailable. Selected-return diagnostics still
+require every selected outcome, and missing marks on held positions remain
+explicit portfolio valuation problems. Older saved execution evidence without
+transaction counts uses price availability alone. Existing saved benchmark
+values are not rewritten.

@@ -39,5 +39,9 @@ class SimulationResult:
 		return not any(item.kind is EventKind.FAILURE for item in self.events)
 
 	@property
+	def portfolio_complete(self) -> bool:
+		return self.successful and bool(self.valuations) and self.valuations[-1].session.session_date == self.request.end and not any(item.kind in (EventKind.SKIP, EventKind.UNFILLED_BUY, EventKind.UNFILLED_EXIT) for item in self.events) and all(item.marks_current for item in self.valuations)
+
+	@property
 	def complete(self) -> bool:
-		return self.successful and not any(item.kind in (EventKind.SKIP, EventKind.UNFILLED_BUY, EventKind.UNFILLED_EXIT) for item in self.events) and all(item.marks_current for item in self.valuations) and all(item.complete or item.entry.timing.exit_session.session_date > self.request.end for item in self.benchmarks)
+		return self.portfolio_complete and all(item.complete or item.entry.timing.exit_session.session_date > self.request.end for item in self.benchmarks)

@@ -125,4 +125,5 @@ def test_stage5_offline_fixture_trains_exports_reloads_and_simulates_later_range
 	prices.missing.add((samples.calendar.session(date(2024, 7, 8)), 17))
 	incomplete = simulate(request, samples.boundary, samples.calendar, FixedModelScores(fixed, signals), prices)
 	assert incomplete.successful and not incomplete.complete
-	assert any(event.kind is EventKind.UNFILLED_BUY for event in incomplete.events)
+	assert not any(event.kind is EventKind.UNFILLED_BUY for event in incomplete.events)
+	assert any(event.kind is EventKind.BUY and event.ticker_id == 3 and event.session.session_date == date(2024, 7, 8) for event in incomplete.events)

@@ -107,7 +107,7 @@ class SavedExecutionPrices(ExecutionPriceSource):
 			raise ReplayCoverageError(f"Saved execution quotes do not cover session {session.session_date.isoformat()}")
 		if frame.ticker_ids != ticker_ids:
 			if self.allow_subsets and set(ticker_ids).issubset(frame.ticker_ids):
-				return ExecutionFrame(self.source,session,ticker_ids,tuple(q for q in frame.quotes if q.ticker_id in ticker_ids),tuple(q for q in frame.issues if q.ticker_id in ticker_ids))
+				return ExecutionFrame(self.source,session,ticker_ids,tuple(q for q in frame.quotes if q.ticker_id in ticker_ids),tuple(q for q in frame.issues if q.ticker_id in ticker_ids),tuple((t,c) for t,c in frame.transaction_counts if t in ticker_ids))
 			missing = sorted(set(ticker_ids) - set(frame.ticker_ids))
 			extra = sorted(set(frame.ticker_ids) - set(ticker_ids))
 			raise ReplayCoverageError(f"Saved execution quote coverage differs for {session.session_date.isoformat()}; missing={missing}, extra={extra}")
@@ -129,7 +129,8 @@ class SavedExecutionPrices(ExecutionPriceSource):
 			if frame_values is not None and not isinstance(frame_values,list):
 				raise ValueError("Saved execution ticker IDs must be a list")
 			frame_ids = ticker_ids if frame_values is None else tuple(_integer(v,"execution ticker ID") for v in frame_values)
-			frames.append(ExecutionFrame(source, session, frame_ids, tuple(quotes), tuple(issues)))
+			activity = tuple((_integer(item.get("ticker_id"), "transaction ticker"), None if item.get("transactions") is None else _integer(item["transactions"], "transaction count")) for item in _rows(value.get("transaction_counts", []), "transaction counts"))
+			frames.append(ExecutionFrame(source, session, frame_ids, tuple(quotes), tuple(issues), activity))
 		cutoff = datetime.fromisoformat(_text(report.get("execution_audit_cutoff"), "execution audit cutoff"))
 		return cls(source, cutoff, tuple(frames),allow_subsets=bool(report.get("dynamic_universe")))
 

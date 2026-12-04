@@ -25,6 +25,14 @@ class BenchmarkResult:
 	selected_percentiles: tuple[tuple[int, float | None], ...]
 	complete: bool
 
+	@property
+	def available_count(self) -> int:
+		return sum(value is not None for _, value in self.returns)
+
+	@property
+	def excluded_count(self) -> int:
+		return len(self.returns) - self.available_count
+
 
 def benchmark_entry(forecast: DecisionForecast, frame: ExecutionFrame) -> BenchmarkEntry:
 	return BenchmarkEntry(forecast.sample.timing, tuple(item.ticker_id for item in forecast.prediction.eligibility if item.state is EligibilityState.ELIGIBLE), tuple(item.ticker_id for item in forecast.prediction.ranking), frame)
@@ -33,12 +41,14 @@ def benchmark_entry(forecast: DecisionForecast, frame: ExecutionFrame) -> Benchm
 def evaluate_benchmark(entry: BenchmarkEntry, exit_prices: ExecutionFrame | None, target: TargetSpec) -> BenchmarkResult:
 	if exit_prices is not None and (exit_prices.session != entry.timing.exit_session or exit_prices.source != entry.entry_prices.source):
 		raise ValueError("Benchmark requires the exact next-session close and source")
-	entry_prices = {item.ticker_id: item.price for item in entry.entry_prices.quotes}
-	exits = {} if exit_prices is None else {item.ticker_id: item.price for item in exit_prices.quotes}
+	entry_activity = dict(entry.entry_prices.transaction_counts)
+	exit_activity = {} if exit_prices is None else dict(exit_prices.transaction_counts)
+	entry_prices = {item.ticker_id: item.price for item in entry.entry_prices.quotes if not entry_activity or (entry_activity.get(item.ticker_id) or 0) > 0}
+	exits = {} if exit_prices is None else {item.ticker_id: item.price for item in exit_prices.quotes if not exit_activity or (exit_activity.get(item.ticker_id) or 0) > 0}
 	returns = tuple((ticker_id, close_to_close_return(float(entry_prices[ticker_id]), float(exits[ticker_id]), target) if ticker_id in entry_prices and ticker_id in exits else None) for ticker_id in entry.eligible_tickers)
 	values = dict(returns)
-	complete = bool(returns) and all(value is not None for _, value in returns)
 	pool = tuple(value for _, value in returns if value is not None)
+	complete = bool(pool)
 	selected = tuple(values[ticker_id] for ticker_id in entry.selected_tickers)
 	selected_return = sum(value for value in selected if value is not None) / len(selected) if selected and all(value is not None for value in selected) else None
 	percentiles = []

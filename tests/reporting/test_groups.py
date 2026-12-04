@@ -322,3 +322,32 @@ def test_lightweight_listing_refreshes_without_loading_unselected_details(tmp_pa
 		return read(path)
 	monkeypatch.setattr(module,"_safe_json_load",listing_only)
 	assert len(reports._SummaryService(str(service.runs_root)).list_runs(include_invalid=False))==1
+
+
+def test_group_finalization_uses_compact_children_not_prediction_manifests(simulation, tmp_path, monkeypatch):
+	from stockguidance.runs import service as module
+	service = RunDirectoryService(tmp_path / 'runs')
+	parent = service.create(RunConfig(RunOperation.SIMULATION, {}))
+	service.start(parent.run_id)
+	child = service.create(RunConfig(RunOperation.TRIAL, {'ensemble_method': 'score_sum'}, parent.run_id))
+	service.start(child.run_id)
+	persist_simulation_result(service, child, simulation.run())
+	original = module._safe_json_load
+	def compact_children_only(path):
+		assert path != child.manifest_path, 'Group aggregation loaded full child prediction history'
+		return original(path)
+	monkeypatch.setattr(module, '_safe_json_load', compact_children_only)
+	report = save_group(service, parent, finalize=True)
+	assert report['complete'] and report['completed_returns'] == 1
+	assert len(report['children']) == 1
+
+
+def test_epoch_chart_labels_individual_networks_alongside_ensembles():
+	rows = []
+	for group, method, equity in [('members', None, 1010), ('scores', 'score_sum', 1020), ('ranks', 'rank_sum', 1030)]:
+		parameters = {} if method is None else {'ensemble_method': method}
+		rows.append({'Parameter group': group, 'Parameters': parameters, 'Epoch': 100,
+			'Final value ($)': equity})
+	points = reports._epoch_summary(rows, False)
+	assert {point['Series'] for point in points} == {'Decision method: Individual networks',
+		'Decision method: score_sum', 'Decision method: rank_sum'}

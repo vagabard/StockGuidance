@@ -59,7 +59,8 @@ def test_report_comparison_and_reading_reject_legacy_or_incompatible_economics(s
 
 
 def test_unpriced_or_unfilled_position_remains_visible_in_metrics(simulation, tmp_path):
-	simulation.prices.missing.add((simulation.calendar.session(simulation.request.start), 17))
+	for ticker in simulation.request.features.ticker_ids:
+		simulation.prices.missing.add((simulation.calendar.session(simulation.request.start), ticker))
 	path = tmp_path / "incomplete.json"
 	write_report(path, simulation_payload(simulation.run()))
 	summary = simulation_summary(load_report(path))

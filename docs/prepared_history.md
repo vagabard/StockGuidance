@@ -81,3 +81,20 @@ A second read-only check used `price_delta_zscore_20` inputs and 20-session
 per-ticker return z-score targets. It selected 898 tickers and loaded 20 cases
 in 1.168 seconds without allocation tracing, using two bulk value queries
 and 0.986 MB of base arrays.
+
+
+Purchase eligibility requires a usable positive close and transaction count on the
+previous exchange session. Tickers with missing close sessions between their
+first observation in the loaded history and that previous session are excluded
+from purchase ranking. Late starts are allowed; tickers absent on the previous
+session are unavailable. Future observations never influence an earlier decision.
+The frozen model input/output universe remains intact, including zero-filled
+history; this filter controls purchase candidates.
+
+Eligibility evidence includes `interior_missing_sessions` and
+`observed_span_sessions`, currently requiring zero interior gaps. These counts
+allow a future fractional tolerance without changing the coverage definition.
+Prepared replay uses one cached int32 cumulative-count array (four bytes per
+session/ticker) and constant-time lookup per ticker at each decision, with no
+additional database queries. The direct database eligibility adapter uses a
+bounded aggregate query over retained history through the previous session.
